@@ -165,7 +165,7 @@ mod dpapi {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use zeroize::{Zeroize, Zeroizing};
+    use zeroize::Zeroize;
 
     const MAGIC_V1: &[u8; 8] = b"MLAESG01";
     const KEY_LEN: usize = 32;
