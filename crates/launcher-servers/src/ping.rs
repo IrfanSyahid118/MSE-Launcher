@@ -173,7 +173,13 @@ async fn resolve_minecraft_srv(host: &str) -> Option<(String, u16)> {
     let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
     sock.send_to(&query, (server_ip, 53)).await.ok()?;
     let mut resp = [0u8; 1024];
-    let (n, _) = sock.recv_from(&mut resp).await.ok()?;
+    let (n, _) = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        sock.recv_from(&mut resp),
+    )
+    .await
+    .ok()?
+    .ok()?;
     parse_srv_dns_response(&resp[..n], tx_id)
 }
 
@@ -199,6 +205,9 @@ fn read_dns_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> {
             }
             offset = ptr;
             continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
         }
         let end = offset.checked_add(1 + len as usize)?;
         let label = std::str::from_utf8(packet.get(offset + 1..end)?).ok()?;
@@ -345,8 +354,14 @@ pub fn normalize_favicon(raw: Option<&str>) -> Option<String> {
     if clean.is_empty() {
         return None;
     }
-    if clean.starts_with("data:image/") {
-        Some(clean)
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        let allowed = lower.starts_with("data:image/png;base64,")
+            || lower.starts_with("data:image/jpeg;base64,")
+            || lower.starts_with("data:image/jpg;base64,")
+            || lower.starts_with("data:image/webp;base64,")
+            || lower.starts_with("data:image/gif;base64,");
+        allowed.then_some(clean)
     } else {
         Some(format!("data:image/png;base64,{}", clean))
     }
@@ -417,12 +432,12 @@ pub async fn query_minecraft_server_status(
             if let Some(chunk) = temp_buf.get(..n) {
                 buffer.extend_from_slice(chunk);
             }
-            if buffer.len() > 512 * 1024 {
+            if buffer.len() > (MAX_PING_PACKET_LEN as usize).saturating_add(8) {
                 break;
             }
 
             if let Some((packet_len, len_bytes)) = decode_varint(&buffer, 0) {
-                if packet_len <= 0 {
+                if packet_len <= 0 || packet_len > MAX_PING_PACKET_LEN {
                     break;
                 }
                 let total_needed = len_bytes.saturating_add(packet_len as usize);

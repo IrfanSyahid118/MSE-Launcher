@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.2.1-beta)'
+        description: 'Release tag name (e.g. v1.2.2-beta)'
         required: false
         type: string
       publish:
@@ -57,15 +57,20 @@ jobs:
       - name: Stage Windows release assets
         id: stage
         shell: pwsh
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
 
           $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $cargoVersion = $cargoMatch.Matches[0].Groups[1].Value.Trim()
 
-          $tag = '${{ github.ref_name }}'
-          if ('${{ github.ref }}' -notlike 'refs/tags/*') {
-            $inputTag = '${{ inputs.tag }}'
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_REF -notlike 'refs/tags/*') {
+            $inputTag = $env:INPUT_TAG
             if (-not [string]::IsNullOrWhiteSpace($inputTag)) {
               $tag = $inputTag.Trim()
             } else {
@@ -106,7 +111,7 @@ jobs:
           Copy-Item $msiFile.FullName $msiOut -Force
           Copy-Item $portableSrc.FullName $portableOut -Force
 
-          $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          $baseUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag"
           $winPlatform = [ordered]@{
             installer = [ordered]@{
               name   = $nsisName
@@ -235,7 +240,7 @@ jobs:
           tar -czf $tarOut -C 'target/release' 'minecraft-launcher-desktop'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          $baseUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag"
           $linuxPlatform = [ordered]@{
             installer = [ordered]@{
               name   = $debName
@@ -298,15 +303,18 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
 
           $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $cargoVersion = $cargoMatch.Matches[0].Groups[1].Value.Trim()
 
-          $tag = '${{ github.ref_name }}'
-          if ('${{ github.ref }}' -notlike 'refs/tags/*') {
-            $inputTag = '${{ inputs.tag }}'
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_REF -notlike 'refs/tags/*') {
+            $inputTag = $env:INPUT_TAG
             if (-not [string]::IsNullOrWhiteSpace($inputTag)) {
               $tag = $inputTag.Trim()
             } else {

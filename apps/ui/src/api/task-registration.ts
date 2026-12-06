@@ -115,6 +115,7 @@ export function registerInstallTask(
   }
   if (buffered?.done) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.instances })
+    void queryClient.invalidateQueries({ queryKey: ['content'] })
     store.pushToast(t('browse.installDone', { title }))
     return 'done'
   }

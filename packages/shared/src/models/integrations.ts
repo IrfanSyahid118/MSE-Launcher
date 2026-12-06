@@ -1,5 +1,5 @@
 /** Urutan sumber kunci sesuai §10.3: yang pertama ditemukan dipakai. */
-export type IntegrationSource = 'env' | 'config' | 'settings' | 'proxy' | 'builtin'
+export type IntegrationSource = 'env' | 'settings' | 'proxy' | 'builtin'
 
 /**
  * Status satu integrasi yang butuh kunci. `source` menunjukkan dari mana kunci

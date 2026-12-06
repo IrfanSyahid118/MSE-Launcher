@@ -127,7 +127,7 @@ fn is_compatible_major(requested: u32, actual: u32) -> bool {
 
 pub fn component_for_major(major: u32) -> &'static str {
     match major {
-        8 => "jre-legacy",
+        0..=8 => "jre-legacy",
         16 => "java-runtime-alpha",
         17 => "java-runtime-gamma",
         21 => "java-runtime-delta",
@@ -268,9 +268,22 @@ where
                     )?;
                     if let Some(parent) = link_path.parent() {
                         launcher_security::ensure_descendants_no_symlink(&target_dir, parent)?;
-                        let _ = std::fs::create_dir_all(parent);
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            LauncherErrorPayload::file_system(format!(
+                                "Gagal membuat folder symlink {:?}: {}",
+                                parent, e
+                            ))
+                        })?;
                     }
-                    let _ = std::os::unix::fs::symlink(target, &link_path);
+                    if std::fs::symlink_metadata(&link_path).is_ok() {
+                        launcher_security::safe_remove_file_within(&target_dir, &link_path)?;
+                    }
+                    std::os::unix::fs::symlink(target, &link_path).map_err(|e| {
+                        LauncherErrorPayload::file_system(format!(
+                            "Gagal membuat symlink runtime {:?}: {}",
+                            link_path, e
+                        ))
+                    })?;
                 }
                 #[cfg(not(unix))]
                 let _ = target;

@@ -17,7 +17,7 @@ export const instanceJavaSettingsSchema = z.object({
 
 export const instanceMemorySchema = z.object({
   overrideGlobal: z.boolean(),
-  minMb: z.number().int().min(512).max(262_144).nullable(),
+  minMb: z.number().int().min(256).max(262_144).nullable(),
   maxMb: z.number().int().min(512).max(262_144).nullable(),
 })
 

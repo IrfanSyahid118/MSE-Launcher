@@ -147,6 +147,24 @@
   width: 100%;
 }
 
+@media (max-width: 780px) {
+  .splitView {
+    flex-direction: column;
+    height: auto;
+  }
+
+  .masterPane {
+    min-height: 260px;
+    max-height: 320px;
+  }
+
+  .detailPane {
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+  }
+}
+
 .masterPane {
   flex: 1;
   min-width: 0;
@@ -391,7 +409,7 @@
 }
 
 .versionSelect option {
-  background: #141417;
+  background: var(--bg-solid);
   color: var(--text-primary);
 }
 
@@ -399,6 +417,35 @@
   font-size: 11.5px;
   color: var(--text-tertiary);
   margin: 0;
+}
+
+.blockedNotice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+  color: var(--text-primary);
+}
+
+.blockedNotice svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--warning);
+}
+
+.blockedText {
+  margin: 0 0 8px 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.blockedActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .detailActionArea {

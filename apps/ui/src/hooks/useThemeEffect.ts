@@ -7,29 +7,32 @@ import type { Settings } from '@mc/shared'
  * matchMedia di renderer otomatis mengikuti.
  */
 export function useThemeEffect(settings: Settings | undefined): void {
+  const mode = settings?.theme.mode
+  const reduceTransparency = settings?.theme.reduceTransparency
+  const reduceMotion = settings?.theme.reduceMotion
+
   useEffect(() => {
-    if (!settings) {
+    if (mode === undefined || reduceTransparency === undefined || reduceMotion === undefined) {
       return
     }
     const root = document.documentElement
     const media = window.matchMedia('(prefers-color-scheme: dark)')
 
     const apply = (): void => {
-      const resolved =
-        settings.theme.mode === 'system' ? (media.matches ? 'dark' : 'light') : settings.theme.mode
+      const resolved = mode === 'system' ? (media.matches ? 'dark' : 'light') : mode
       root.dataset['theme'] = resolved
-      root.dataset['transparency'] = settings.theme.reduceTransparency ? 'reduced' : 'full'
-      root.dataset['motion'] = settings.theme.reduceMotion ? 'reduced' : 'full'
+      root.dataset['transparency'] = reduceTransparency ? 'reduced' : 'full'
+      root.dataset['motion'] = reduceMotion ? 'reduced' : 'full'
     }
 
     apply()
 
-    if (settings.theme.mode !== 'system') {
+    if (mode !== 'system') {
       return
     }
     media.addEventListener('change', apply)
     return () => {
       media.removeEventListener('change', apply)
     }
-  }, [settings])
+  }, [mode, reduceTransparency, reduceMotion])
 }

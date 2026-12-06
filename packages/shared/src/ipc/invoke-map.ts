@@ -140,7 +140,12 @@ export interface IpcInvokeMap {
     res: { taskId: string }
   }
   'content:remove': {
-    req: { instanceId: string; provider: ContentProviderId; projectId: string }
+    req: {
+      instanceId: string
+      provider: ContentProviderId
+      projectId: string
+      worldId?: string | undefined
+    }
     res: Instance
   }
   'content:toggle': {

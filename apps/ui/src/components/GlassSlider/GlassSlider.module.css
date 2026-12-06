@@ -54,8 +54,12 @@
     border-color var(--dur-fast) var(--ease-out);
 }
 
-.root:hover .thumb,
-.thumb:hover {
+.root[data-disabled] .thumb {
+  cursor: not-allowed;
+}
+
+.root:not([data-disabled]):hover .thumb,
+.root:not([data-disabled]) .thumb:hover {
   transform: scale(1.25);
   box-shadow:
     0 0 0 5px var(--accent-soft),
@@ -63,7 +67,7 @@
     var(--knob-shadow);
 }
 
-.thumb:active {
+.root:not([data-disabled]) .thumb:active {
   cursor: grabbing;
   transform: scale(1.08);
   box-shadow:

@@ -160,6 +160,7 @@ export function InstallDock(): ReactNode {
 
   const cancelLaunch = (): void => {
     if (!launchTaskId || launchTaskId.startsWith('launch-')) return
+    if (launchProgress?.stage === t('installDock.cancelling')) return
     const prevProgress = launchProgress
     setLaunchProgress({
       stage: t('installDock.cancelling'),
@@ -200,10 +201,8 @@ export function InstallDock(): ReactNode {
               consoleAriaLabel={t('installDock.consoleAria')}
               onCancel={() => {
                 void invoke('tasks:cancel', { taskId: job.taskId })
-                  .then(() => {
-                    removeInstallJob(job.taskId)
-                  })
                   .catch((err) => {
+                    removeInstallJob(job.taskId)
                     pushToast(errorMessage(err, t('error.unknown')), 'error')
                   })
               }}

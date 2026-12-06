@@ -17,13 +17,36 @@ pub fn default_install_dir() -> PathBuf {
     PathBuf::from(r"C:\MSE Launcher")
 }
 
-pub fn default_portable_dir() -> PathBuf {
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        if !user_profile.trim().is_empty() {
-            return PathBuf::from(user_profile)
-                .join("Desktop")
-                .join("MSE Launcher Portable");
+fn resolve_desktop_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Ok(output) = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Environment]::GetFolderPath('Desktop')",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Some(PathBuf::from(path));
+                }
+            }
         }
+    }
+    std::env::var("USERPROFILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| PathBuf::from(v).join("Desktop"))
+}
+
+pub fn default_portable_dir() -> PathBuf {
+    if let Some(desktop) = resolve_desktop_dir() {
+        return desktop.join("MSE Launcher Portable");
     }
     PathBuf::from(r"C:\MSE Launcher Portable")
 }
@@ -36,10 +59,11 @@ pub fn user_data_dir() -> Option<PathBuf> {
 }
 
 pub fn desktop_shortcut_path() -> Option<PathBuf> {
-    std::env::var("USERPROFILE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| PathBuf::from(v).join("Desktop").join("MSE Launcher.lnk"))
+    resolve_desktop_dir().map(|d| d.join("MSE Launcher.lnk"))
+}
+
+pub fn portable_desktop_shortcut_path() -> Option<PathBuf> {
+    resolve_desktop_dir().map(|d| d.join("MSE Launcher Portable.lnk"))
 }
 
 pub fn start_menu_shortcut_path() -> Option<PathBuf> {
@@ -136,20 +160,24 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
 pub fn close_running_launcher() {
     #[cfg(windows)]
     {
-        let script = r#"
-for ($i = 0; $i -lt 10; $i++) {
-    $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.ProcessName -in @('MSE Launcher', 'minecraft-launcher-desktop') -or $_.ProcessName -like 'MSE.Launcher*'
-    }
-    if (-not $procs) { break }
-    if ($i -eq 0) {
-        $procs | ForEach-Object { $_.CloseMainWindow() | Out-Null }
-    } elseif ($i -ge 3) {
+        let self_pid = std::process::id();
+        let script = format!(
+            r#"
+$selfPid = {self_pid}
+for ($i = 0; $i -lt 10; $i++) {{
+    $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {{
+        $_.Id -ne $selfPid -and ($_.ProcessName -in @('MSE Launcher', 'minecraft-launcher-desktop') -or $_.ProcessName -like 'MSE.Launcher*')
+    }}
+    if (-not $procs) {{ break }}
+    if ($i -eq 0) {{
+        $procs | ForEach-Object {{ $_.CloseMainWindow() | Out-Null }}
+    }} elseif ($i -ge 3) {{
         $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-    }
+    }}
     Start-Sleep -Milliseconds 250
-}
-"#;
+}}
+"#
+        );
         let _ = std::process::Command::new("powershell.exe")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
@@ -158,7 +186,7 @@ for ($i = 0; $i -lt 10; $i++) {
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                script,
+                &script,
             ])
             .status();
     }

@@ -286,7 +286,38 @@ fn resolve_cli_java_path(path: &Path) -> Result<PathBuf, LauncherErrorPayload> {
     Ok(validated)
 }
 
-fn find_java_executable(paths: &DataPaths, preferred: Option<&Path>) -> Option<PathBuf> {
+fn probe_java_major(exe: &Path) -> Option<u32> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("-version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let idx = text.find("version \"")?;
+    let rest = &text[idx + 9..];
+    let ver = rest.split('"').next()?;
+    let mut parts = ver.split(['.', '_', '-']);
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        parts.next()?.parse().ok()
+    } else {
+        Some(first)
+    }
+}
+
+fn find_java_executable(
+    paths: &DataPaths,
+    preferred: Option<&Path>,
+    required_major: Option<u32>,
+) -> Option<PathBuf> {
     if let Some(p) = preferred {
         if let Ok(validated) = resolve_cli_java_path(p) {
             return Some(validated);
@@ -295,17 +326,34 @@ fn find_java_executable(paths: &DataPaths, preferred: Option<&Path>) -> Option<P
 
     let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
 
-    #[cfg(target_os = "windows")]
-    let platform_key = "windows-x64";
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    let platform_keys: &[&str] = &["windows-arm64", "windows-x64", "windows-x86"];
+    #[cfg(all(target_os = "windows", target_arch = "x86"))]
+    let platform_keys: &[&str] = &["windows-x86", "windows-x64"];
+    #[cfg(all(
+        target_os = "windows",
+        not(any(target_arch = "aarch64", target_arch = "x86"))
+    ))]
+    let platform_keys: &[&str] = &["windows-x64", "windows-x86", "windows-arm64"];
     #[cfg(target_os = "linux")]
-    let platform_key = "linux";
-    #[cfg(target_os = "macos")]
-    let platform_key = "mac-os";
+    let platform_keys: &[&str] = &["linux", "linux-i386"];
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let platform_keys: &[&str] = &["mac-os-arm64", "mac-os"];
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    let platform_keys: &[&str] = &["mac-os", "mac-os-arm64"];
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    let platform_key = "linux";
+    let platform_keys: &[&str] = &["linux"];
 
-    let platform_dir = paths.runtimes_dir.join(platform_key);
-    for root in [&platform_dir, &paths.runtimes_dir] {
+    let mut roots: Vec<(PathBuf, bool)> = platform_keys
+        .iter()
+        .map(|k| (paths.runtimes_dir.join(k), true))
+        .collect();
+    roots.push((paths.runtimes_dir.clone(), false));
+
+    let mut candidates_with_major: Vec<(PathBuf, u32)> = Vec::new();
+    let mut fallback: Option<PathBuf> = None;
+
+    for (root, is_platform_dir) in &roots {
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
                 if !entry
@@ -314,9 +362,28 @@ fn find_java_executable(paths: &DataPaths, preferred: Option<&Path>) -> Option<P
                 {
                     continue;
                 }
-                let bin_java = entry.path().join("bin").join(exe_name);
-                if let Ok(validated) = resolve_cli_java_path(&bin_java) {
-                    return Some(validated);
+                if *is_platform_dir && !entry.path().join(".mse-java-complete.json").is_file() {
+                    continue;
+                }
+                let candidates = [
+                    entry.path().join("bin").join(exe_name),
+                    entry
+                        .path()
+                        .join("jre.bundle")
+                        .join("Contents")
+                        .join("Home")
+                        .join("bin")
+                        .join(exe_name),
+                ];
+                for bin_java in candidates {
+                    if let Ok(validated) = resolve_cli_java_path(&bin_java) {
+                        if fallback.is_none() {
+                            fallback = Some(validated.clone());
+                        }
+                        if let Some(major) = probe_java_major(&validated) {
+                            candidates_with_major.push((validated, major));
+                        }
+                    }
                 }
             }
         }
@@ -325,8 +392,37 @@ fn find_java_executable(paths: &DataPaths, preferred: Option<&Path>) -> Option<P
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
         let candidate = PathBuf::from(java_home).join("bin").join(exe_name);
         if let Ok(validated) = resolve_cli_java_path(&candidate) {
-            return Some(validated);
+            if fallback.is_none() {
+                fallback = Some(validated.clone());
+            }
+            if let Some(major) = probe_java_major(&validated) {
+                candidates_with_major.push((validated, major));
+            }
         }
+    }
+
+    if let Some(req) = required_major {
+        if let Some((best, _)) = candidates_with_major
+            .iter()
+            .filter(|(_, m)| *m == req)
+            .min_by_key(|(_, m)| *m)
+            .or_else(|| {
+                candidates_with_major
+                    .iter()
+                    .filter(|(_, m)| *m >= req)
+                    .min_by_key(|(_, m)| *m)
+            })
+        {
+            return Some(best.clone());
+        }
+    }
+
+    if let Some((best, _)) = candidates_with_major.into_iter().max_by_key(|(_, m)| *m) {
+        return Some(best);
+    }
+
+    if let Some(best_fallback) = fallback {
+        return Some(best_fallback);
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -758,6 +854,7 @@ impl LoaderService {
         }
 
         let java_bin = java_executable.map(|p| p.to_path_buf());
+        let required_major = parent.java_version.as_ref().map(|j| j.major_version);
         let http = self.http.clone();
         let runner: InstallerRunner<'_> = Box::new(move |jar_path, shared_dir| {
             let jar_path = jar_path.to_path_buf();
@@ -765,12 +862,13 @@ impl LoaderService {
             let java_bin = java_bin.clone();
             Box::pin(async move {
                 let paths = DataPaths::new(shared_dir.parent().unwrap_or(&shared_dir));
-                let exe = find_java_executable(&paths, java_bin.as_deref()).ok_or_else(|| {
-                    LauncherErrorPayload::new(
-                        ErrorCode::JavaMissing,
-                        "Java tidak ditemukan untuk menjalankan installer Forge/NeoForge.",
-                    )
-                })?;
+                let exe = find_java_executable(&paths, java_bin.as_deref(), required_major)
+                    .ok_or_else(|| {
+                        LauncherErrorPayload::new(
+                            ErrorCode::JavaMissing,
+                            "Java tidak ditemukan untuk menjalankan installer Forge/NeoForge.",
+                        )
+                    })?;
                 let _ = http;
                 run_java_install_client(&exe, &jar_path, &shared_dir).await
             })
@@ -1022,16 +1120,22 @@ mod ps_tests {
         #[cfg(not(target_os = "windows"))]
         let (platform_key, exe_name) = ("linux", "java");
 
-        let bin_dir = paths
+        let runtime_dir = paths
             .runtimes_dir
             .join(platform_key)
-            .join("java-runtime-delta")
-            .join("bin");
+            .join("java-runtime-delta");
+        let bin_dir = runtime_dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            runtime_dir.join(".mse-java-complete.json"),
+            b"{\"component\":\"java-runtime-delta\"}",
+        )
+        .unwrap();
         let java_exe = bin_dir.join(exe_name);
         std::fs::write(&java_exe, b"stub").unwrap();
 
-        let found = super::find_java_executable(&paths, None).expect("must find nested runtime");
+        let found =
+            super::find_java_executable(&paths, None, None).expect("must find nested runtime");
         assert!(found.ends_with(exe_name));
 
         #[cfg(windows)]

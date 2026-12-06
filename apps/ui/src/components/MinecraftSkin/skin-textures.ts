@@ -164,7 +164,9 @@ export async function extractSkinFaces(skinSrc: string): Promise<ExtractedSkinRe
 
   return new Promise<ExtractedSkinResult | null>((resolve) => {
     const img = new Image()
-    img.crossOrigin = 'anonymous'
+    if (skinSrc.startsWith('http://') || skinSrc.startsWith('https://')) {
+      img.crossOrigin = 'anonymous'
+    }
 
     img.onload = () => {
       try {
@@ -447,7 +449,9 @@ export async function extractCapeFaces(capeSrc: string | undefined | null): Prom
 
   return new Promise<CapeFaces | null>((resolve) => {
     const img = new Image()
-    img.crossOrigin = 'anonymous'
+    if (capeSrc.startsWith('http://') || capeSrc.startsWith('https://')) {
+      img.crossOrigin = 'anonymous'
+    }
 
     img.onload = () => {
       try {

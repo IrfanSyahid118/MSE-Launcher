@@ -182,11 +182,21 @@ function ShellLayout(): ReactNode {
       }
       bufferTaskError(taskId, error)
     })
+    let mounted = true
+    const beforeLogCount = useAppStore.getState().launcherLogs.length
     void invoke('logs:launcherHistory', undefined)
       .then((history) => {
-        if (Array.isArray(history) && history.length > 0) {
+        if (!mounted || !Array.isArray(history) || history.length === 0) return
+        const current = useAppStore.getState().launcherLogs
+        if (current.length <= beforeLogCount) {
           setLauncherLogs(history)
+          return
         }
+        const historyKeys = new Set(history.map((l) => `${l.time}|${l.stream}|${l.line}`))
+        const newLiveLines = current
+          .slice(beforeLogCount)
+          .filter((l) => !historyKeys.has(`${l.time}|${l.stream}|${l.line}`))
+        setLauncherLogs([...history, ...newLiveLines])
       })
       .catch(() => {})
     const offLauncherLog = window.launcher.on('launcher:log', (incoming) => {
@@ -259,6 +269,7 @@ function ShellLayout(): ReactNode {
       }])
     })
     return () => {
+      mounted = false
       flushDeferredLogs()
       document.removeEventListener('visibilitychange', onVisibilityChange)
       offProgress()

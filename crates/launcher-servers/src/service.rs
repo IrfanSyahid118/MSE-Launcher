@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use std::sync::{Arc, Mutex};
+
 use launcher_platform::DataPaths;
 use launcher_security::validate_instance_id;
 use launcher_types::{
@@ -17,11 +19,15 @@ type RawServerData = (HashMap<String, NbtTag>, Vec<HashMap<String, NbtTag>>);
 #[derive(Clone)]
 pub struct ServerService {
     paths: DataPaths,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl ServerService {
     pub fn new(paths: DataPaths) -> Self {
-        Self { paths }
+        Self {
+            paths,
+            write_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     fn servers_file(&self, instance_id: &str) -> Result<PathBuf, LauncherErrorPayload> {
@@ -164,7 +170,10 @@ impl ServerService {
                 Self::quarantine_corrupt_file(file_path);
 
                 let bak_path = file_path.with_extension("dat.bak");
-                if bak_path.exists() {
+                let bak_is_symlink = fs::symlink_metadata(&bak_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !bak_is_symlink && bak_path.exists() {
                     if let Ok(bak_bytes) = fs::read(&bak_path) {
                         if let Ok((_name, bak_root)) = read_nbt_buffer(&bak_bytes) {
                             let _ = Self::write_bytes_atomic(file_path, &bak_bytes);
@@ -294,6 +303,7 @@ impl ServerService {
         instance_id: &str,
         entry: InstanceServerEntry,
     ) -> Result<Vec<InstanceServerEntry>, LauncherErrorPayload> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let target_ip = entry.ip.trim().to_string();
         if target_ip.is_empty() {
             return Err(LauncherErrorPayload::invalid_input(
@@ -329,6 +339,7 @@ impl ServerService {
         instance_id: &str,
         ip: &str,
     ) -> Result<Vec<InstanceServerEntry>, LauncherErrorPayload> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let file_path = self.servers_file(instance_id)?;
         let (root, mut server_compounds) = Self::read_servers_raw(&file_path)?;
 
@@ -353,7 +364,9 @@ impl ServerService {
         old_ip: &str,
         updated: InstanceServerEntry,
     ) -> Result<Vec<InstanceServerEntry>, LauncherErrorPayload> {
-        if updated.ip.trim().is_empty() {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let new_ip = updated.ip.trim().to_string();
+        if new_ip.is_empty() {
             return Err(LauncherErrorPayload::invalid_input(
                 "Alamat server (IP) tidak boleh kosong.",
             ));
@@ -364,15 +377,31 @@ impl ServerService {
         let target_old = old_ip.trim();
         let new_compound = Self::create_server_compound(&updated);
 
-        if let Some(pos) = server_compounds.iter().position(|c| {
-            c.get("ip")
-                .and_then(|t| match &t.value {
-                    NbtValue::String(s) => Some(s.as_str()),
-                    _ => None,
-                })
-                .map(|s| s.eq_ignore_ascii_case(target_old))
-                .unwrap_or(false)
-        }) {
+        let ip_of = |c: &HashMap<String, NbtTag>| -> Option<String> {
+            c.get("ip").and_then(|t| match &t.value {
+                NbtValue::String(s) => Some(s.as_str().to_string()),
+                _ => None,
+            })
+        };
+
+        if let Some(pos) = server_compounds
+            .iter()
+            .position(|c| ip_of(c).is_some_and(|s| s.eq_ignore_ascii_case(target_old)))
+        {
+            let duplicate_elsewhere = server_compounds.iter().enumerate().any(|(idx, c)| {
+                idx != pos && ip_of(c).is_some_and(|s| s.eq_ignore_ascii_case(&new_ip))
+            });
+            if duplicate_elsewhere {
+                return Err(LauncherErrorPayload::invalid_input(format!(
+                    "Server dengan IP '{}' sudah ada.",
+                    new_ip
+                )));
+            }
+            server_compounds[pos] = new_compound;
+        } else if let Some(pos) = server_compounds
+            .iter()
+            .position(|c| ip_of(c).is_some_and(|s| s.eq_ignore_ascii_case(&new_ip)))
+        {
             server_compounds[pos] = new_compound;
         } else {
             server_compounds.push(new_compound);

@@ -213,7 +213,12 @@ pub fn expand_arguments_json(
 }
 
 pub fn argfile_quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n");
+    format!("\"{}\"", escaped)
 }
 
 pub fn should_use_argfile(java_major: u32, total_len: usize, has_access_token: bool) -> bool {

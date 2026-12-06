@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, Search } from 'lucide-react'
@@ -34,6 +34,12 @@ export function VersionManagerDialog({
   const { t, language } = useI18n()
   const [query, setQuery] = useState('')
   const scrollRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!open) {
+      setQuery('')
+    }
+  }, [open])
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()

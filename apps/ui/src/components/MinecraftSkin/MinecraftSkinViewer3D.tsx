@@ -170,12 +170,14 @@ export function MinecraftSkinViewer3D({
     const container = containerRef.current
     if (!container) return
 
+    const isIntersectingRef = { current: true }
     const updateVisibility = (): void => {
-      setIsRenderable(document.visibilityState === 'visible')
+      setIsRenderable(isIntersectingRef.current && document.visibilityState === 'visible')
     }
     const observer = new IntersectionObserver((entries) => {
       const entry = entries[0]
       if (entry) {
+        isIntersectingRef.current = entry.isIntersecting
         setIsRenderable(entry.isIntersecting && document.visibilityState === 'visible')
       }
     }, { threshold: 0.01 })
@@ -616,12 +618,23 @@ export function MinecraftSkinViewer3D({
   }, [skinData, isSlim, detectedSlim, capeData])
 
   useEffect(() => {
-    if (!isRenderable) return
+    if (!interactive) {
+      isDraggingRef.current = false
+      setIsDragging(false)
+    }
+  }, [interactive])
+
+  useEffect(() => {
+    if (!isRenderable || webglFailed) return
     let animId: number | null = null
+    const reducedMotion =
+      document.documentElement.dataset['motion'] === 'reduced' ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
     const animate = (): void => {
-      if (document.hidden) {
+      if (document.hidden || webglFailed) {
         animId = null
+        animFrameIdRef.current = null
         return
       }
       animId = requestAnimationFrame(animate)
@@ -651,7 +664,7 @@ export function MinecraftSkinViewer3D({
       }
 
       if (parts) {
-        if (!isDraggingRef.current) {
+        if (!isDraggingRef.current && !reducedMotion) {
           targetYawRef.current += 0.0025 * autoRotateSpeed
 
           const breath = Math.sin(elapsedTime * 2.2) * 0.18
@@ -675,15 +688,16 @@ export function MinecraftSkinViewer3D({
         }
       }
 
-      if (renderer && scene && camera) {
+      if (renderer && scene && camera && !contextLostRef.current) {
         renderer.render(scene, camera)
       }
     }
 
     animId = requestAnimationFrame(animate)
+    animFrameIdRef.current = animId
 
     const onVisibilityChange = (): void => {
-      if (!document.hidden && animId === null) {
+      if (!document.hidden && animId === null && !webglFailed) {
         animId = requestAnimationFrame(animate)
         animFrameIdRef.current = animId
       }
@@ -695,15 +709,19 @@ export function MinecraftSkinViewer3D({
       if (animId !== null) {
         cancelAnimationFrame(animId)
       }
+      animFrameIdRef.current = null
     }
-  }, [autoRotateSpeed, isRenderable])
+  }, [autoRotateSpeed, isRenderable, webglFailed])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     if (!interactive) return
     isDraggingRef.current = true
     setIsDragging(true)
     lastMousePosRef.current = { x: e.clientX, y: e.clientY }
-    ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
+    try {
+      ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
+    } catch {
+    }
   }
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {

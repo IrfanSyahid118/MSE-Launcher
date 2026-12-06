@@ -5,7 +5,22 @@ mod windows_ops;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tauri::Emitter;
+
+static PENDING_UNINSTALL_CLEANUP: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+static UNINSTALL_CLEANUP_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+fn maybe_schedule_uninstall_cleanup() {
+    if !UNINSTALL_CLEANUP_SCHEDULED.swap(true, Ordering::SeqCst) {
+        if let Ok(mut guard) = PENDING_UNINSTALL_CLEANUP.lock() {
+            if let Some((current_exe, install_dir)) = guard.take() {
+                windows_ops::schedule_self_cleanup(&current_exe, &install_dir);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,7 +213,7 @@ async fn installer_run_install(
 
         if is_portable && options.desktop_shortcut {
             emit_progress(&app, 85, "shortcuts");
-            if let Some(desktop_lnk) = windows_ops::desktop_shortcut_path() {
+            if let Some(desktop_lnk) = windows_ops::portable_desktop_shortcut_path() {
                 windows_ops::create_shortcut(&exe_dest, &desktop_lnk, "MSE Launcher Portable")?;
             }
         }
@@ -245,7 +260,8 @@ async fn installer_run_uninstall(
         ] {
             let candidate = install_dir.join(file_name);
             if candidate.exists() {
-                let _ = std::fs::remove_file(&candidate);
+                std::fs::remove_file(&candidate)
+                    .map_err(|e| format!("Failed to remove {file_name}: {e}"))?;
             }
         }
 
@@ -258,7 +274,9 @@ async fn installer_run_uninstall(
         }
 
         emit_progress(&app, 100, "done");
-        windows_ops::schedule_self_cleanup(&current_exe, &install_dir);
+        if let Ok(mut guard) = PENDING_UNINSTALL_CLEANUP.lock() {
+            *guard = Some((current_exe, install_dir));
+        }
         Ok(())
     })
     .await
@@ -273,6 +291,7 @@ fn installer_launch_and_exit(
     if let Some(path) = exe_path.filter(|p| !p.trim().is_empty()) {
         windows_ops::launch_executable(&PathBuf::from(path))?;
     }
+    maybe_schedule_uninstall_cleanup();
     app.exit(0);
     Ok(())
 }
@@ -284,11 +303,12 @@ fn installer_window_minimize(window: tauri::WebviewWindow) {
 
 #[tauri::command]
 fn installer_window_close(app: tauri::AppHandle) {
+    maybe_schedule_uninstall_cleanup();
     app.exit(0);
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             installer_get_state,
             installer_pick_folder,
@@ -298,6 +318,11 @@ fn main() {
             installer_window_minimize,
             installer_window_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MSE Launcher Setup");
+        .build(tauri::generate_context!())
+        .expect("error while building MSE Launcher Setup");
+    app.run(|_, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            maybe_schedule_uninstall_cleanup();
+        }
+    });
 }

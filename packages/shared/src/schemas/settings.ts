@@ -13,7 +13,7 @@ export const themeSettingsSchema = z.object({
 export const memorySettingsSchema = z
   .object({
     defaultMaxMb: z.number().int().min(512).max(262_144).default(DEFAULT_MEMORY.defaultMaxMb),
-    defaultMinMb: z.number().int().min(512).max(262_144).default(DEFAULT_MEMORY.defaultMinMb),
+    defaultMinMb: z.number().int().min(256).max(262_144).default(DEFAULT_MEMORY.defaultMinMb),
   })
   .refine((value) => value.defaultMinMb <= value.defaultMaxMb, {
     message: 'RAM minimum tidak boleh melebihi RAM maksimum.',
@@ -64,7 +64,18 @@ export const themePatchSchema = z.object({
 
 export const memoryPatchSchema = z.object({
   defaultMaxMb: z.number().int().min(512).max(262_144).optional(),
-  defaultMinMb: z.number().int().min(512).max(262_144).optional(),
+  defaultMinMb: z.number().int().min(256).max(262_144).optional(),
+})
+
+export const javaPatchSchema = z.object({
+  preferManaged: z.boolean().optional(),
+  customPath: z.string().min(1).nullable().optional(),
+  jvmPreset: jvmPresetSchema.optional(),
+  customJvmArgs: z.string().optional(),
+})
+
+export const downloadPatchSchema = z.object({
+  parallelism: z.number().int().min(1).max(16).optional(),
 })
 
 export const discordPatchSchema = z.object({
@@ -77,8 +88,8 @@ export const discordPatchSchema = z.object({
 export const settingsPatchSchema = z.object({
   theme: themePatchSchema.optional(),
   memory: memoryPatchSchema.optional(),
-  java: javaSettingsSchema.partial().optional(),
-  downloads: downloadSettingsSchema.partial().optional(),
+  java: javaPatchSchema.optional(),
+  downloads: downloadPatchSchema.optional(),
   discord: discordPatchSchema.optional(),
   language: languageSchema.optional(),
   activeAccountId: z.uuid().nullable().optional(),

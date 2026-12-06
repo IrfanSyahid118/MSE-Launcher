@@ -76,9 +76,8 @@ function CapeThumbnail({ capeUrl, name }: { capeUrl?: string | undefined; name: 
       return
     }
     void extractCapeFaces(capeUrl).then((faces) => {
-      if (active && faces) {
-        setFaceUrl(faces.back)
-      }
+      if (!active) return
+      setFaceUrl(faces ? faces.back : null)
     })
     return () => {
       active = false
@@ -115,6 +114,8 @@ export function SkinSelector(): ReactNode {
   const setActiveCape = useSetActiveCape()
 
   const customSkinUrl = useAppStore((state) => state.customSkinUrl)
+  const skinSlim = useAppStore((state) => state.skinSlim)
+  const selectedSkinType = useAppStore((state) => state.selectedSkinType)
   const accountSkinType = useAppStore((state) =>
     account ? state.accountSkinTypes[account.id] : undefined,
   )
@@ -141,6 +142,7 @@ export function SkinSelector(): ReactNode {
   const [defaultSkinsOpen, setDefaultSkinsOpen] = useState(true)
   const [accountDialogOpen, setAccountDialogOpen] = useState(false)
   const [editDialogOpen, setEditDialogOpen] = useState(false)
+  const [dialogArmModel, setDialogArmModel] = useState<ArmModel>('classic')
   const [packDialogOpen, setPackDialogOpen] = useState(false)
   const [targetInstanceId, setTargetInstanceId] = useState<string>('all')
 
@@ -148,38 +150,43 @@ export function SkinSelector(): ReactNode {
   const capeFileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    if (!account) return
+    if (!account) {
+      setArmModel(skinSlim ? 'slim' : 'classic')
+      if (selectedSkinType === 'alex') {
+        setSelection(DEFAULT_ALEX)
+      } else if (selectedSkinType === 'steve') {
+        setSelection(DEFAULT_STEVE)
+      } else if (customSkinUrl) {
+        setSelection({ id: 'custom', name: t('skin.uploadedSkin'), skinUrl: customSkinUrl })
+      } else {
+        setSelection(skinSlim ? DEFAULT_ALEX : DEFAULT_STEVE)
+      }
+      return
+    }
+
+    const explicitSlim = account.skinVariant ? account.skinVariant === 'slim' : null
 
     if (accountSkinType === 'steve') {
-      setArmModel('classic')
-      setSkinSlim(false)
+      const nextSlim = explicitSlim ?? false
+      setArmModel(nextSlim ? 'slim' : 'classic')
       setSelection(DEFAULT_STEVE)
-      setSelectedSkin('steve')
-      setSelectedSkinType('steve')
       return
     }
     if (accountSkinType === 'alex') {
-      setArmModel('slim')
-      setSkinSlim(true)
+      const nextSlim = explicitSlim ?? true
+      setArmModel(nextSlim ? 'slim' : 'classic')
       setSelection(DEFAULT_ALEX)
-      setSelectedSkin('alex')
-      setSelectedSkinType('alex')
       return
     }
 
     const isAccountSlim = account.skinVariant === 'slim'
     setArmModel(isAccountSlim ? 'slim' : 'classic')
-    setSkinSlim(isAccountSlim)
 
     if (account.skinUrl) {
       if (account.skinUrl === DEFAULT_ALEX.skinUrl) {
         setSelection(DEFAULT_ALEX)
-        setSelectedSkin('alex')
-        setSelectedSkinType('alex')
       } else if (account.skinUrl === DEFAULT_STEVE.skinUrl) {
         setSelection(DEFAULT_STEVE)
-        setSelectedSkin('steve')
-        setSelectedSkinType('steve')
       } else {
         const resolvedUrl = resolveSkinUrl(account.skinUrl) ?? account.skinUrl
         const isCustomMicrosoft = account.type === 'microsoft' && accountSkinType === 'custom'
@@ -189,19 +196,17 @@ export function SkinSelector(): ReactNode {
           name: resolvedType === 'microsoft' ? `${account.username} (${t('settings.mojangBadge')})` : t('skin.customSkin'),
           skinUrl: resolvedUrl,
         })
-        setSelectedSkinType(resolvedType)
-        if (resolvedType === 'custom') {
-          setAccountCustomSkin(account.id, resolvedUrl)
-        }
       }
+    } else {
+      const nextSlim = account.skinVariant === 'slim'
+      setSelection(nextSlim ? DEFAULT_ALEX : DEFAULT_STEVE)
     }
   }, [
     account,
     accountSkinType,
-    setAccountCustomSkin,
-    setSkinSlim,
-    setSelectedSkin,
-    setSelectedSkinType,
+    customSkinUrl,
+    selectedSkinType,
+    skinSlim,
     t,
   ])
 
@@ -273,17 +278,18 @@ export function SkinSelector(): ReactNode {
     )
   }
 
-  const applyArmModel = async (next: ArmModel): Promise<void> => {
+  const applyArmModel = async (next: ArmModel): Promise<boolean> => {
     setArmModel(next)
     setSkinSlim(next === 'slim')
     if (account) {
       const isPreset = selection.id === 'alex' || selection.id === 'steve'
+      const candidateCustom = accountCustomSkin ?? customSkinUrl
       const rawCustom =
-        customSkinUrl &&
-        !customSkinUrl.startsWith('asset:') &&
-        !customSkinUrl.startsWith('http://asset.localhost') &&
-        !customSkinUrl.startsWith('https://asset.localhost')
-          ? customSkinUrl
+        candidateCustom &&
+        !candidateCustom.startsWith('asset:') &&
+        !candidateCustom.startsWith('http://asset.localhost') &&
+        !candidateCustom.startsWith('https://asset.localhost')
+          ? candidateCustom
           : undefined
       const fallbackPresetUrl = next === 'slim' ? DEFAULT_ALEX.skinUrl : DEFAULT_STEVE.skinUrl
       const skinData = isPreset
@@ -296,13 +302,16 @@ export function SkinSelector(): ReactNode {
           skinVariant: next === 'slim' ? 'slim' : 'classic',
           capeData: account.capeUrl,
         })
+        return true
       } catch (err) {
         pushToast(
           t('skin.updateFailedToast', { error: errorMessage(err, t('common.unknown')) }),
           'error',
         )
+        return false
       }
     }
+    return true
   }
 
   const handleFileUpload = (event: ChangeEvent<HTMLInputElement>): void => {
@@ -313,6 +322,11 @@ export function SkinSelector(): ReactNode {
       pushToast(t('skin.pngOnlyError'), 'error')
       return
     }
+    if (file.size > 2 * 1024 * 1024) {
+      pushToast(t('skin.readFileError'), 'error')
+      return
+    }
+    const targetAccount = account
     const reader = new FileReader()
     reader.onload = async (loadEvent) => {
       const dataUrl = loadEvent.target?.result
@@ -320,13 +334,13 @@ export function SkinSelector(): ReactNode {
         pushToast(t('skin.readFileError'), 'error')
         return
       }
-      if (account) {
+      if (targetAccount) {
         try {
           await updateAccountSkin.mutateAsync({
-            accountId: account.id,
+            accountId: targetAccount.id,
             skinData: dataUrl,
             skinVariant: isSlim ? 'slim' : 'classic',
-            capeData: account.capeUrl,
+            capeData: targetAccount.capeUrl,
           })
         } catch (err) {
           pushToast(
@@ -335,10 +349,8 @@ export function SkinSelector(): ReactNode {
           )
           return
         }
-      }
-      if (account) {
-        setAccountCustomSkin(account.id, dataUrl)
-        setAccountSkinType(account.id, 'custom')
+        setAccountCustomSkin(targetAccount.id, dataUrl)
+        setAccountSkinType(targetAccount.id, 'custom')
       } else {
         setCustomSkinUrl(dataUrl)
       }
@@ -376,7 +388,7 @@ export function SkinSelector(): ReactNode {
         t('skin.syncSuccessToast', { username: updated.username, count: capeCount }),
       )
     } catch (err) {
-      pushToast(t('skin.syncFailedToast', { error: String(err) }), 'error')
+      pushToast(t('skin.syncFailedToast', { error: errorMessage(err, t('error.unknown')) }), 'error')
     }
   }
 
@@ -400,7 +412,7 @@ export function SkinSelector(): ReactNode {
         pushToast(t('skin.capeRemovedToast'))
       }
     } catch (err) {
-      pushToast(t('skin.capeChangeFailedToast', { error: String(err) }), 'error')
+      pushToast(t('skin.capeChangeFailedToast', { error: errorMessage(err, t('error.unknown')) }), 'error')
     }
   }
 
@@ -412,23 +424,31 @@ export function SkinSelector(): ReactNode {
       pushToast(t('skin.capePngOnlyError'), 'error')
       return
     }
-    if (!account) {
+    if (file.size > 2 * 1024 * 1024) {
+      pushToast(t('skin.readFileError'), 'error')
+      return
+    }
+    const targetAccount = account
+    if (!targetAccount) {
       pushToast(t('skin.selectAccountFirst'), 'error')
       return
     }
     const reader = new FileReader()
     reader.onload = async (loadEvent) => {
       const dataUrl = loadEvent.target?.result
-      if (typeof dataUrl !== 'string') return
+      if (typeof dataUrl !== 'string') {
+        pushToast(t('skin.readFileError'), 'error')
+        return
+      }
       try {
         await setActiveCape.mutateAsync({
-          accountId: account.id,
+          accountId: targetAccount.id,
           customCapeData: dataUrl,
         })
         setViewBack(true)
         pushToast(t('skin.customCapeInstalledToast'))
       } catch (err) {
-        pushToast(t('skin.customCapeFailedToast', { error: String(err) }), 'error')
+        pushToast(t('skin.customCapeFailedToast', { error: errorMessage(err, t('error.unknown')) }), 'error')
       }
     }
     reader.onerror = () => {
@@ -462,7 +482,7 @@ export function SkinSelector(): ReactNode {
       )
       setPackDialogOpen(false)
     } catch (err) {
-      pushToast(t('skin.packInstallFailedToast', { error: String(err) }), 'error')
+      pushToast(t('skin.packInstallFailedToast', { error: errorMessage(err, t('error.unknown')) }), 'error')
     }
   }
 
@@ -631,7 +651,9 @@ export function SkinSelector(): ReactNode {
 
                   {/* Official Mojang Capes */}
                   {account?.capes?.map((cape) => {
-                    const isCapeActive = account.activeCapeId === cape.id || (cape.state === 'ACTIVE' && activeSkin.capeUrl)
+                    const isCapeActive = account.activeCapeId
+                      ? account.activeCapeId === cape.id
+                      : cape.state === 'ACTIVE' && Boolean(activeSkin.capeUrl)
                     const displayName = getCapeDisplayName(cape.alias, t('skin.officialCape'))
                     return (
                       <button
@@ -797,7 +819,12 @@ export function SkinSelector(): ReactNode {
 
       <GlassDialog
         open={editDialogOpen}
-        onOpenChange={setEditDialogOpen}
+        onOpenChange={(nextOpen) => {
+          if (nextOpen) {
+            setDialogArmModel(armModel)
+          }
+          setEditDialogOpen(nextOpen)
+        }}
         title={t('skin.editingSkinTitle')}
         closeLabel={t('common.close')}
         size="lg"
@@ -814,10 +841,12 @@ export function SkinSelector(): ReactNode {
             <button
               type="button"
               className={styles.primaryButton}
-              onClick={() => {
-                setEditDialogOpen(false)
-                setSkinSlim(armModel === 'slim')
-                pushToast(t('skin.savedForLauncherToast'))
+              onClick={async () => {
+                const ok = await applyArmModel(dialogArmModel)
+                if (ok) {
+                  setEditDialogOpen(false)
+                  pushToast(t('skin.savedForLauncherToast'))
+                }
               }}
             >
               <Check size={13} aria-hidden />
@@ -831,7 +860,7 @@ export function SkinSelector(): ReactNode {
             <MinecraftSkin3D
               skinUrl={selection.skinUrl}
               capeUrl={activeSkin.capeUrl}
-              isSlim={isSlim}
+              isSlim={dialogArmModel === 'slim'}
               interactive
               bare
               zoom={1.32}
@@ -850,9 +879,9 @@ export function SkinSelector(): ReactNode {
               <button
                 type="button"
                 role="radio"
-                aria-checked={armModel === 'classic'}
-                className={`${styles.armOption} ${armModel === 'classic' ? styles.armOptionActive : ''}`}
-                onClick={() => applyArmModel('classic')}
+                aria-checked={dialogArmModel === 'classic'}
+                className={`${styles.armOption} ${dialogArmModel === 'classic' ? styles.armOptionActive : ''}`}
+                onClick={() => setDialogArmModel('classic')}
                 data-testid="skin-dialog-model-classic"
               >
                 {t('skin.armClassic')}
@@ -860,9 +889,9 @@ export function SkinSelector(): ReactNode {
               <button
                 type="button"
                 role="radio"
-                aria-checked={armModel === 'slim'}
-                className={`${styles.armOption} ${armModel === 'slim' ? styles.armOptionActive : ''}`}
-                onClick={() => applyArmModel('slim')}
+                aria-checked={dialogArmModel === 'slim'}
+                className={`${styles.armOption} ${dialogArmModel === 'slim' ? styles.armOptionActive : ''}`}
+                onClick={() => setDialogArmModel('slim')}
                 data-testid="skin-dialog-model-slim"
               >
                 {t('skin.armSlim')}

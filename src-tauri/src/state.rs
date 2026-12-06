@@ -47,6 +47,7 @@ impl AppState {
 
         let secrets = SecretStore::new(paths.secrets_file.clone());
 
+        let auth = MicrosoftAuthService::new(paths.clone(), accounts.clone(), secrets.clone());
         let launch = LaunchService::new(
             paths.clone(),
             versions.clone(),
@@ -57,7 +58,8 @@ impl AppState {
             instances.clone(),
             accounts.clone(),
             secrets.clone(),
-        );
+        )
+        .with_auth_service(auth.clone());
 
         let servers = ServerService::new(paths.clone());
         let content = ContentService::with_secrets(
@@ -67,7 +69,6 @@ impl AppState {
             secrets.clone(),
         );
 
-        let auth = MicrosoftAuthService::new(paths.clone(), accounts.clone(), secrets.clone());
         let discord = DiscordRpcService::new(settings.get().discord);
 
         Self {

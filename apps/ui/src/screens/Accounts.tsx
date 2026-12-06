@@ -138,6 +138,7 @@ export function Accounts(): ReactNode {
                         type="button"
                         className={styles.removeBtn}
                         onClick={() => removeAccount(account.id, account.username)}
+                        disabled={signOut.isPending}
                         aria-label={`${t('account.signOut')} ${account.username}`}
                         title={t('account.signOut')}
                       >

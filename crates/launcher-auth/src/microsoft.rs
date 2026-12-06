@@ -478,9 +478,8 @@ impl MicrosoftAuthService {
             if let Some(latest) = self.accounts.get(&account.id) {
                 if Self::is_expiry_still_valid(latest.expires_at.as_deref()) {
                     let secret_key = format!("tokens:{}", latest.id);
-                    if let Some(mut secret_data) = self.secrets.get(&secret_key).await {
+                    if let Some(secret_data) = self.secrets.get(&secret_key).await {
                         let parsed = serde_json::from_str::<AccountTokens>(&secret_data);
-                        secret_data.zeroize();
                         if let Ok(tokens) = parsed {
                             let mut hydrated = latest;
                             hydrated.tokens = Some(tokens);
@@ -496,24 +495,27 @@ impl MicrosoftAuthService {
         })?;
 
         let secret_key = format!("tokens:{}", account.id);
-        let mut stored_secret = self.secrets.get(&secret_key).await;
+        let stored_secret = self.secrets.get(&secret_key).await;
         let mut refresh_token = stored_secret
             .as_deref()
             .and_then(|data| {
                 serde_json::from_str::<AccountTokens>(data)
-                    .map(|t| t.refresh_token.clone())
                     .ok()
-                    .or_else(|| Some(data.to_string()))
+                    .map(|t| t.refresh_token.clone())
+                    .filter(|rt| !rt.trim().is_empty())
             })
-            .or_else(|| account.tokens.as_ref().map(|t| t.refresh_token.clone()))
+            .or_else(|| {
+                account
+                    .tokens
+                    .as_ref()
+                    .map(|t| t.refresh_token.clone())
+                    .filter(|rt| !rt.trim().is_empty())
+            })
             .ok_or_else(|| {
                 LauncherErrorPayload::auth_failed(
-                    "Sesi akun Microsoft tidak ditemukan. Silakan masuk kembali.",
+                    "Sesi akun Microsoft tidak ditemukan atau korup. Silakan masuk kembali.",
                 )
             })?;
-        if let Some(ref mut s) = stored_secret {
-            s.zeroize();
-        }
 
         let res = self
             .http
@@ -535,6 +537,14 @@ impl MicrosoftAuthService {
             LauncherErrorPayload::network(format!("Gagal membaca respons server Microsoft: {}", e))
         })?;
 
+        if status.as_u16() == 429 {
+            text.zeroize();
+            refresh_token.zeroize();
+            return Err(LauncherErrorPayload::rate_limited(
+                "Terlalu banyak permintaan ke server autentikasi Microsoft. Coba lagi sebentar.",
+            ));
+        }
+
         let token_resp: TokenResponse = match serde_json::from_str(&text) {
             Ok(parsed) => {
                 text.zeroize();
@@ -543,6 +553,12 @@ impl MicrosoftAuthService {
             Err(e) => {
                 text.zeroize();
                 refresh_token.zeroize();
+                if status.is_server_error() {
+                    return Err(LauncherErrorPayload::network(format!(
+                        "Server Microsoft sedang bermasalah (HTTP {}): {}",
+                        status, e
+                    )));
+                }
                 return Err(LauncherErrorPayload::auth_failed(format!(
                     "Format respons refresh token tidak valid (HTTP {}): {}",
                     status, e
@@ -571,6 +587,7 @@ impl MicrosoftAuthService {
 
         let next_refresh = token_resp
             .refresh_token
+            .filter(|rt| !rt.trim().is_empty())
             .or_else(|| Some(refresh_token.clone()));
         refresh_token.zeroize();
 
@@ -824,8 +841,8 @@ impl MicrosoftAuthService {
             .or_else(|| profile_data.skins.first());
         let mut skin_url = active_skin.map(|s| s.url.clone());
         if let Some(ref mut url) = skin_url {
-            if url.starts_with("http://") {
-                *url = url.replace("http://", "https://");
+            if let Some(rest) = url.strip_prefix("http://") {
+                *url = format!("https://{}", rest);
             }
         }
         let skin_variant = active_skin.and_then(|s| s.variant.as_ref().map(|v| v.to_lowercase()));
@@ -837,8 +854,8 @@ impl MicrosoftAuthService {
         let active_cape_id = active_cape.and_then(|c| c.id.clone());
         let mut cape_url = active_cape.map(|c| c.url.clone());
         if let Some(ref mut url) = cape_url {
-            if url.starts_with("http://") {
-                *url = url.replace("http://", "https://");
+            if let Some(rest) = url.strip_prefix("http://") {
+                *url = format!("https://{}", rest);
             }
         }
 
@@ -846,8 +863,8 @@ impl MicrosoftAuthService {
             .capes
             .into_iter()
             .map(|c| {
-                let url = if c.url.starts_with("http://") {
-                    c.url.replace("http://", "https://")
+                let url = if let Some(rest) = c.url.strip_prefix("http://") {
+                    format!("https://{}", rest)
                 } else {
                     c.url
                 };
@@ -874,8 +891,12 @@ impl MicrosoftAuthService {
                         .is_ok()
                         {
                             if let Ok(res) = self.http.get(url).await {
-                                if let Ok(bytes) = res.bytes().await {
-                                    let _ = std::fs::write(&target_skin, bytes);
+                                if res.status().is_success() {
+                                    if let Ok(bytes) = res.bytes().await {
+                                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                            let _ = std::fs::write(&target_skin, bytes);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -892,8 +913,12 @@ impl MicrosoftAuthService {
                         .is_ok()
                         {
                             if let Ok(res) = self.http.get(url).await {
-                                if let Ok(bytes) = res.bytes().await {
-                                    let _ = std::fs::write(&target_cape, bytes);
+                                if res.status().is_success() {
+                                    if let Ok(bytes) = res.bytes().await {
+                                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                            let _ = std::fs::write(&target_cape, bytes);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -946,15 +971,13 @@ impl MicrosoftAuthService {
             .ok_or_else(|| LauncherErrorPayload::not_found("Akun tidak ditemukan."))?;
 
         let secret_key = format!("tokens:{}", account.id);
-        let mut secret_data = self.secrets.get(&secret_key).await.ok_or_else(|| {
+        let secret_data = self.secrets.get(&secret_key).await.ok_or_else(|| {
             LauncherErrorPayload::auth_failed(
                 "Token autentikasi tidak ditemukan. Silakan login ulang.",
             )
         })?;
 
-        let tokens = serde_json::from_str::<AccountTokens>(&secret_data);
-        secret_data.zeroize();
-        let tokens = tokens.map_err(|e| {
+        let tokens = serde_json::from_str::<AccountTokens>(&secret_data).map_err(|e| {
             LauncherErrorPayload::auth_failed(format!("Gagal membaca token: {}", e))
         })?;
 
@@ -1045,8 +1068,8 @@ impl MicrosoftAuthService {
             .or_else(|| profile_data.skins.first());
         let mut skin_url = active_skin.map(|s| s.url.clone());
         if let Some(ref mut url) = skin_url {
-            if url.starts_with("http://") {
-                *url = url.replace("http://", "https://");
+            if let Some(rest) = url.strip_prefix("http://") {
+                *url = format!("https://{}", rest);
             }
         }
         let skin_variant = active_skin.and_then(|s| s.variant.as_ref().map(|v| v.to_lowercase()));
@@ -1058,8 +1081,8 @@ impl MicrosoftAuthService {
         let active_cape_id = active_cape.and_then(|c| c.id.clone());
         let mut cape_url = active_cape.map(|c| c.url.clone());
         if let Some(ref mut url) = cape_url {
-            if url.starts_with("http://") {
-                *url = url.replace("http://", "https://");
+            if let Some(rest) = url.strip_prefix("http://") {
+                *url = format!("https://{}", rest);
             }
         }
 
@@ -1067,8 +1090,8 @@ impl MicrosoftAuthService {
             .capes
             .into_iter()
             .map(|c| {
-                let url = if c.url.starts_with("http://") {
-                    c.url.replace("http://", "https://")
+                let url = if let Some(rest) = c.url.strip_prefix("http://") {
+                    format!("https://{}", rest)
                 } else {
                     c.url
                 };
@@ -1095,8 +1118,12 @@ impl MicrosoftAuthService {
                         .is_ok()
                         {
                             if let Ok(res) = self.http.get(url_str).await {
-                                if let Ok(bytes) = res.bytes().await {
-                                    let _ = std::fs::write(&target_skin, bytes);
+                                if res.status().is_success() {
+                                    if let Ok(bytes) = res.bytes().await {
+                                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                            let _ = std::fs::write(&target_skin, bytes);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1114,8 +1141,12 @@ impl MicrosoftAuthService {
                         .is_ok()
                         {
                             if let Ok(res) = self.http.get(url_str).await {
-                                if let Ok(bytes) = res.bytes().await {
-                                    let _ = std::fs::write(&target_cape, bytes);
+                                if res.status().is_success() {
+                                    if let Ok(bytes) = res.bytes().await {
+                                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                            let _ = std::fs::write(&target_cape, bytes);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1209,16 +1240,36 @@ impl MicrosoftAuthService {
             account.active_cape_id = Some(cid.to_string());
             account.cape_url = matching_url.clone();
 
-            if let Some(ref url) = matching_url {
+            if let Some(url) = matching_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let normalized_url = if let Some(rest) = url.strip_prefix("http://") {
+                    format!("https://{}", rest)
+                } else {
+                    url.to_string()
+                };
                 if launcher_security::ensure_descendants_no_symlink(&skins_dir, &target_cape)
                     .is_ok()
                 {
-                    if let Ok(res) = self.http.get(url).await {
-                        if let Ok(bytes) = res.bytes().await {
-                            let _ = std::fs::write(&target_cape, bytes);
+                    let mut cached = false;
+                    if let Ok(res) = self.http.get(&normalized_url).await {
+                        if res.status().is_success() {
+                            if let Ok(bytes) = res.bytes().await {
+                                if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                    cached = std::fs::write(&target_cape, bytes).is_ok();
+                                }
+                            }
                         }
                     }
+                    if !cached && std::fs::symlink_metadata(&target_cape).is_ok() {
+                        let _ =
+                            launcher_security::safe_remove_file_within(&skins_dir, &target_cape);
+                    }
                 }
+            } else if std::fs::symlink_metadata(&target_cape).is_ok() {
+                let _ = launcher_security::safe_remove_file_within(&skins_dir, &target_cape);
             }
         } else {
             let mut resp = self

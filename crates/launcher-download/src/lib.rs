@@ -72,16 +72,15 @@ pub async fn verify_local_file_hashes(
     expected_sha1: Option<&str>,
     expected_sha256: Option<&str>,
 ) -> bool {
-    if !path.exists() {
+    let Ok(sym_meta) = fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
         return false;
     }
 
     if let Some(size) = expected_size {
-        if let Ok(meta) = fs::metadata(path).await {
-            if meta.len() != size {
-                return false;
-            }
-        } else {
+        if sym_meta.len() != size {
             return false;
         }
     }
@@ -184,6 +183,20 @@ fn normalized_dest_key(path: &Path) -> String {
     for comp in path.components() {
         match comp {
             std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !matches!(
+                    cleaned.components().next_back(),
+                    None | Some(
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                ) {
+                    cleaned.pop();
+                } else if !cleaned.has_root() {
+                    cleaned.push(comp.as_os_str());
+                }
+            }
             other => cleaned.push(other.as_os_str()),
         }
     }
@@ -214,12 +227,25 @@ fn deduplicate_tasks(tasks: Vec<DownloadTask>) -> Result<Vec<DownloadTask>, Laun
         let key = normalized_dest_key(&task.destination);
         if let Some(&idx) = index_by_dest.get(&key) {
             let existing = &mut deduped[idx];
+            let matching_sha1 = existing.expected_sha1.is_some()
+                && existing
+                    .expected_sha1
+                    .as_deref()
+                    .zip(task.expected_sha1.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+            let matching_sha256 = existing.expected_sha256.is_some()
+                && existing
+                    .expected_sha256
+                    .as_deref()
+                    .zip(task.expected_sha256.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
             if hashes_conflict(&existing.expected_sha1, &task.expected_sha1)
                 || hashes_conflict(&existing.expected_sha256, &task.expected_sha256)
                 || existing
                     .expected_size
                     .zip(task.expected_size)
                     .is_some_and(|(a, b)| a != b)
+                || (existing.url != task.url && !matching_sha1 && !matching_sha256)
             {
                 return Err(LauncherErrorPayload::invalid_input(format!(
                     "Konflik target unduhan untuk tujuan yang sama: {:?}",
@@ -300,11 +326,19 @@ impl DownloadManager {
         cancelled: Option<&Arc<AtomicBool>>,
         on_chunk: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<(), LauncherErrorPayload> {
-        let temp_path = task
+        if let Ok(meta) = fs::symlink_metadata(&task.destination).await {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(LauncherErrorPayload::invalid_input(
+                    "Target unduhan tidak boleh berupa symlink atau direktori.",
+                ));
+            }
+        }
+        let parent_dir = task
             .destination
             .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(bounded_temp_filename(&task.destination));
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temp_path = parent_dir.join(bounded_temp_filename(&task.destination));
         let mut temp_guard = TempFileGuard::new(temp_path.clone());
 
         let response = tokio::select! {
@@ -317,6 +351,18 @@ impl DownloadManager {
             }
             res = self.http.get(&task.url) => res?,
         };
+        let max_allowed_bytes = task
+            .expected_size
+            .map(|s| s.min(MAX_DOWNLOAD_BYTES))
+            .unwrap_or(MAX_DOWNLOAD_BYTES);
+        if let Some(content_len) = response.content_length() {
+            if content_len > max_allowed_bytes {
+                return Err(LauncherErrorPayload::invalid_input(format!(
+                    "Ukuran Content-Length ({} byte) melebihi batas yang diizinkan untuk {}",
+                    content_len, task.url
+                )));
+            }
+        }
         let mut stream = response.bytes_stream();
 
         let mut file = tokio::fs::OpenOptions::new()
@@ -331,10 +377,7 @@ impl DownloadManager {
         let mut sha1_hasher = Sha1::new();
         let mut sha256_hasher = Sha256::new();
         let mut downloaded_bytes: u64 = 0;
-        let max_allowed_bytes = task
-            .expected_size
-            .map(|s| s.min(MAX_DOWNLOAD_BYTES))
-            .unwrap_or(MAX_DOWNLOAD_BYTES);
+        let mut reported_bytes: u64 = 0;
 
         let write_res: Result<(), LauncherErrorPayload> = async {
             loop {
@@ -360,15 +403,12 @@ impl DownloadManager {
                 })?;
 
                 let chunk_len = chunk.len() as u64;
-                downloaded_bytes = downloaded_bytes.saturating_add(chunk_len);
-                if downloaded_bytes > max_allowed_bytes {
-                    return Err(LauncherErrorPayload::new(
-                        launcher_types::ErrorCode::HashMismatch,
-                        format!(
-                            "Ukuran unduhan melebihi batas yang diizinkan untuk {}",
-                            task.url
-                        ),
-                    ));
+                let next_bytes = downloaded_bytes.saturating_add(chunk_len);
+                if next_bytes > max_allowed_bytes {
+                    return Err(LauncherErrorPayload::invalid_input(format!(
+                        "Ukuran unduhan melebihi batas yang diizinkan untuk {}",
+                        task.url
+                    )));
                 }
 
                 file.write_all(&chunk).await.map_err(|e| {
@@ -378,11 +418,13 @@ impl DownloadManager {
                     ))
                 })?;
 
+                downloaded_bytes = next_bytes;
                 sha1_hasher.update(&chunk);
                 sha256_hasher.update(&chunk);
 
                 if let Some(counter) = bytes_counter {
                     counter.fetch_add(chunk_len, Ordering::Relaxed);
+                    reported_bytes = reported_bytes.saturating_add(chunk_len);
                 }
                 if let Some(notify) = on_chunk {
                     notify();
@@ -402,14 +444,14 @@ impl DownloadManager {
 
         drop(file);
         if let Err(e) = write_res {
-            rollback_bytes(bytes_counter, downloaded_bytes);
+            rollback_bytes(bytes_counter, reported_bytes);
             let _ = fs::remove_file(&temp_path).await;
             return Err(e);
         }
 
         if let Some(expected_size) = task.expected_size {
             if downloaded_bytes != expected_size {
-                rollback_bytes(bytes_counter, downloaded_bytes);
+                rollback_bytes(bytes_counter, reported_bytes);
                 let _ = fs::remove_file(&temp_path).await;
                 return Err(LauncherErrorPayload::new(
                     launcher_types::ErrorCode::HashMismatch,
@@ -495,7 +537,11 @@ impl DownloadManager {
             return Ok(false);
         }
 
-        if let Some(parent) = task.destination.parent() {
+        if let Some(parent) = task
+            .destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent).await.map_err(|e| {
                 LauncherErrorPayload::file_system(format!(
                     "Gagal membuat folder {:?}: {}",
@@ -558,7 +604,10 @@ impl DownloadManager {
             return Ok(());
         }
 
-        let total_bytes: u64 = tasks.iter().filter_map(|t| t.expected_size).sum();
+        let total_bytes: u64 = tasks
+            .iter()
+            .filter_map(|t| t.expected_size)
+            .fold(0u64, |acc, s| acc.saturating_add(s));
         let completed_files = Arc::new(AtomicUsize::new(0));
         let completed_bytes = Arc::new(AtomicU64::new(0));
         let last_emit_ms = Arc::new(AtomicU64::new(0));

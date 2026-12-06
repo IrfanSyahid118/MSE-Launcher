@@ -84,6 +84,11 @@ impl InstancesStore {
     }
 
     pub fn list(&self) -> Result<Vec<Instance>, LauncherErrorPayload> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.list_locked()
+    }
+
+    fn list_locked(&self) -> Result<Vec<Instance>, LauncherErrorPayload> {
         let dir = &self.paths.instances_dir;
         if !dir.exists() {
             launcher_security::ensure_secure_dir(dir, true)?;
@@ -111,12 +116,23 @@ impl InstancesStore {
                 continue;
             }
             let entry_path = entry.path();
+            if fs::symlink_metadata(entry_path.join(MODPACK_INSTALLING_MARKER)).is_ok() {
+                continue;
+            }
             let instance_file = entry_path.join("instance.json");
             if fs::symlink_metadata(&instance_file).is_ok()
                 && launcher_security::ensure_descendants_no_symlink(dir, &instance_file).is_ok()
             {
                 match read_json_file::<Instance>(&instance_file) {
-                    Ok(Some(instance)) => instances.push(instance),
+                    Ok(Some(instance)) if instance.id == dir_name => instances.push(instance),
+                    Ok(Some(instance)) => {
+                        tracing::warn!(
+                            "Mengabaikan instance {:?}: field id '{}' tidak cocok dengan nama folder '{}'",
+                            entry_path,
+                            instance.id,
+                            dir_name
+                        );
+                    }
                     _ => {
                         tracing::warn!("Instance di {:?} korup atau tidak valid", entry_path);
                     }
@@ -143,7 +159,11 @@ impl InstancesStore {
             &instance_file,
         )?;
         match read_json_file::<Instance>(&instance_file)? {
-            Some(instance) => Ok(instance),
+            Some(instance) if instance.id == id => Ok(instance),
+            Some(instance) => Err(LauncherErrorPayload::file_system(format!(
+                "Metadata instance '{}' tidak konsisten dengan ID folder '{}'.",
+                instance.id, id
+            ))),
             None => Err(LauncherErrorPayload::not_found(format!(
                 "Instance dengan ID '{}' tidak ditemukan.",
                 id
@@ -258,9 +278,12 @@ impl InstancesStore {
         instance.icon_url = sanitize_instance_icon_url(instance.icon_url)?;
         let instance_dir =
             launcher_security::safe_subpath(&self.paths.instances_dir, &instance.id)?;
-        if !instance_dir.exists() {
-            return Err(LauncherErrorPayload::not_found(format!(
-                "Instance '{}' tidak ditemukan.",
+        let inst_meta = fs::symlink_metadata(&instance_dir).map_err(|_| {
+            LauncherErrorPayload::not_found(format!("Instance '{}' tidak ditemukan.", instance.id))
+        })?;
+        if inst_meta.file_type().is_symlink() || !inst_meta.is_dir() {
+            return Err(LauncherErrorPayload::invalid_input(format!(
+                "Path instance '{}' tidak valid.",
                 instance.id
             )));
         }
@@ -329,11 +352,33 @@ impl InstancesStore {
         if let Ok(existing) = self.get("default") {
             return Ok(existing);
         }
+        if let Ok(existing_list) = self.list_locked() {
+            if let Some(existing_default) = existing_list
+                .into_iter()
+                .find(|i| i.id == "default" || i.name == "Default")
+            {
+                return Ok(existing_default);
+            }
+        }
 
-        // Remove stale or corrupt empty directory at instances/default so default-1 duplicates aren't created.
+        // Only remove a truly empty directory at instances/default; preserve user data or corrupt backups.
         let default_dir = launcher_security::safe_subpath(&self.paths.instances_dir, "default")?;
-        if fs::symlink_metadata(&default_dir).is_ok() {
-            launcher_security::safe_remove_dir_all_within(&self.paths.instances_dir, &default_dir)?;
+        if let Ok(meta) = fs::symlink_metadata(&default_dir) {
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && fs::read_dir(&default_dir)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false)
+            {
+                launcher_security::safe_remove_dir_all_within(
+                    &self.paths.instances_dir,
+                    &default_dir,
+                )?;
+            } else {
+                return Err(LauncherErrorPayload::file_system(
+                    "Direktori instance 'default' sudah ada dan berisi data tanpa instance.json yang valid.",
+                ));
+            }
         }
 
         self.create_locked(CreateInstanceRequest {

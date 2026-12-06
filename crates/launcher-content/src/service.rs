@@ -258,11 +258,13 @@ impl ContentService {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let (configured, source) = if env_key.is_some() {
+        let (configured, source) = if explicit_proxy.is_some() {
+            (true, Some("proxy".to_string()))
+        } else if env_key.is_some() {
             (true, Some("env".to_string()))
         } else if stored_key.is_some() {
             (true, Some("settings".to_string()))
-        } else if explicit_proxy.is_some() || builtin_proxy.is_some() {
+        } else if builtin_proxy.is_some() {
             (true, Some("proxy".to_string()))
         } else if builtin_key.is_some() {
             (true, Some("builtin".to_string()))
@@ -512,7 +514,9 @@ impl ContentService {
         cancel_flag: Arc<AtomicBool>,
     ) -> Result<Instance, LauncherErrorPayload> {
         let mut instance = self.instances.get(instance_id)?;
-        let mc_dir = self.paths.instances_dir.join(instance_id).join("minecraft");
+        let mc_dir = launcher_security::safe_subpath(&self.paths.instances_dir, instance_id)?
+            .join("minecraft");
+        launcher_security::ensure_descendants_no_symlink(&self.paths.instances_dir, &mc_dir)?;
 
         let mut to_install = vec![plan.target];
         to_install.extend(plan.dependencies);
@@ -528,8 +532,24 @@ impl ContentService {
         }
 
         enum RollbackArtifact {
-            File { parent: PathBuf, path: PathBuf },
-            Dir { parent: PathBuf, path: PathBuf },
+            File {
+                parent: PathBuf,
+                path: PathBuf,
+            },
+            Dir {
+                parent: PathBuf,
+                path: PathBuf,
+            },
+            RestoreFile {
+                parent: PathBuf,
+                original: PathBuf,
+                backup: PathBuf,
+            },
+            RestoreDir {
+                parent: PathBuf,
+                original: PathBuf,
+                backup: PathBuf,
+            },
         }
         enum DeferredRemoval {
             File { parent: PathBuf, path: PathBuf },
@@ -557,94 +577,136 @@ impl ContentService {
                 let mut recorded_world_folder = world_id.map(|s| s.to_string());
 
                 if entry.content_type == ContentType::World {
+                    struct WorldStagingGuard {
+                        root: PathBuf,
+                        dir: PathBuf,
+                    }
+                    impl Drop for WorldStagingGuard {
+                        fn drop(&mut self) {
+                            let _ = launcher_security::safe_remove_dir_all_within(
+                                &self.root, &self.dir,
+                            );
+                        }
+                    }
+
                     let staging_dir = self
                         .paths
                         .root
                         .join("temp")
                         .join(format!("world-extract-{}", uuid::Uuid::new_v4()));
+                    let _staging_guard = WorldStagingGuard {
+                        root: self.paths.root.clone(),
+                        dir: staging_dir.clone(),
+                    };
                     let archive_path = staging_dir.join(&clean_name);
                     let extract_dir = staging_dir.join("extracted");
 
-                    let extract_res: Result<(String, PathBuf, bool), LauncherErrorPayload> =
-                        async {
-                            fs::create_dir_all(&staging_dir).map_err(|e| {
+                    let extract_res: Result<
+                        (String, PathBuf, Option<PathBuf>),
+                        LauncherErrorPayload,
+                    > = async {
+                        fs::create_dir_all(&staging_dir).map_err(|e| {
+                            LauncherErrorPayload::file_system(format!(
+                                "Gagal membuat folder sementara world: {}",
+                                e
+                            ))
+                        })?;
+
+                        self.downloader
+                            .download_all(
+                                vec![DownloadTask {
+                                    url,
+                                    destination: archive_path.clone(),
+                                    expected_sha1: v.sha1.clone(),
+                                    expected_sha256: None,
+                                    expected_size: None,
+                                }],
+                                |_| {},
+                                Arc::clone(&cancel_flag),
+                            )
+                            .await
+                            .map_err(|e| map_cancel_err(&cancel_flag, e))?;
+
+                        check_install_cancelled(&cancel_flag)?;
+                        launcher_archive::extract_zip(&archive_path, &extract_dir, &[])?;
+
+                        let world_root = find_world_root(&extract_dir).ok_or_else(|| {
+                            LauncherErrorPayload::invalid_input(
+                                "Arsip world tidak mengandung berkas level.dat yang valid.",
+                            )
+                        })?;
+
+                        let raw_folder_name = if world_root == extract_dir {
+                            Path::new(&clean_name)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("world")
+                                .to_string()
+                        } else {
+                            world_root
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .ok_or_else(|| {
+                                    LauncherErrorPayload::invalid_input(
+                                        "Nama folder world dalam arsip tidak valid.",
+                                    )
+                                })?
+                                .to_string()
+                        };
+
+                        let folder_name = Self::safe_filename(&raw_folder_name)?;
+                        let dest_world =
+                            launcher_security::safe_subpath(&target_dir, &folder_name)?;
+                        if dest_world.parent() != Some(target_dir.as_path()) {
+                            return Err(LauncherErrorPayload::invalid_input(
+                                "Folder world tidak valid.",
+                            ));
+                        }
+
+                        let backup_world = if fs::symlink_metadata(&dest_world).is_ok() {
+                            let bak_name =
+                                format!("{}.mse-bak-{}", folder_name, uuid::Uuid::new_v4());
+                            let bak_path = launcher_security::safe_subpath(&target_dir, &bak_name)?;
+                            fs::rename(&dest_world, &bak_path).map_err(|e| {
                                 LauncherErrorPayload::file_system(format!(
-                                    "Gagal membuat folder sementara world: {}",
+                                    "Gagal mencadangkan folder world lama: {}",
                                     e
                                 ))
                             })?;
+                            Some(bak_path)
+                        } else {
+                            None
+                        };
 
-                            self.downloader
-                                .download_all(
-                                    vec![DownloadTask {
-                                        url,
-                                        destination: archive_path.clone(),
-                                        expected_sha1: v.sha1.clone(),
-                                        expected_sha256: None,
-                                        expected_size: None,
-                                    }],
-                                    |_| {},
-                                    Arc::clone(&cancel_flag),
-                                )
-                                .await
-                                .map_err(|e| map_cancel_err(&cancel_flag, e))?;
-
-                            check_install_cancelled(&cancel_flag)?;
-                            launcher_archive::extract_zip(&archive_path, &extract_dir, &[])?;
-
-                            let world_root = find_world_root(&extract_dir).ok_or_else(|| {
-                                LauncherErrorPayload::invalid_input(
-                                    "Arsip world tidak mengandung berkas level.dat yang valid.",
-                                )
-                            })?;
-
-                            let raw_folder_name = if world_root == extract_dir {
-                                Path::new(&clean_name)
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("world")
-                                    .to_string()
-                            } else {
-                                world_root
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .ok_or_else(|| {
-                                        LauncherErrorPayload::invalid_input(
-                                            "Nama folder world dalam arsip tidak valid.",
-                                        )
-                                    })?
-                                    .to_string()
-                            };
-
-                            let folder_name = Self::safe_filename(&raw_folder_name)?;
-                            let dest_world =
-                                launcher_security::safe_subpath(&target_dir, &folder_name)?;
-                            if dest_world.parent() != Some(target_dir.as_path()) {
-                                return Err(LauncherErrorPayload::invalid_input(
-                                    "Folder world tidak valid.",
-                                ));
-                            }
-
-                            let existed_before = fs::symlink_metadata(&dest_world).is_ok();
-                            if existed_before {
-                                launcher_security::safe_remove_dir_all_within(
+                        if let Err(err) = move_dir_contents_or_rename(&world_root, &dest_world) {
+                            if fs::symlink_metadata(&dest_world).is_ok() {
+                                let _ = launcher_security::safe_remove_dir_all_within(
                                     &target_dir,
                                     &dest_world,
-                                )?;
+                                );
                             }
-
-                            move_dir_contents_or_rename(&world_root, &dest_world)?;
-                            Ok((folder_name, dest_world, existed_before))
+                            if let Some(ref bak) = backup_world {
+                                let _ = fs::rename(bak, &dest_world);
+                            }
+                            return Err(err);
                         }
-                        .await;
+                        Ok((folder_name, dest_world, backup_world))
+                    }
+                    .await;
 
-                    let _ = launcher_security::safe_remove_dir_all_within(
-                        &self.paths.root,
-                        &staging_dir,
-                    );
-                    let (folder_name, dest_world, existed_before) = extract_res?;
-                    if !existed_before {
+                    let (folder_name, dest_world, backup_world) = extract_res?;
+                    if let Some(bak) = backup_world {
+                        created_artifacts.push(RollbackArtifact::RestoreDir {
+                            parent: target_dir.clone(),
+                            original: dest_world,
+                            backup: bak.clone(),
+                        });
+                        deferred_removals.push(DeferredRemoval::Dir {
+                            parent: target_dir.clone(),
+                            path: bak,
+                        });
+                    } else {
                         created_artifacts.push(RollbackArtifact::Dir {
                             parent: target_dir.clone(),
                             path: dest_world,
@@ -654,7 +716,30 @@ impl ContentService {
                 } else {
                     let dest_file = launcher_security::safe_subpath(&target_dir, &clean_name)?;
                     launcher_security::ensure_descendants_no_symlink(&target_dir, &dest_file)?;
-                    let existed_before = fs::symlink_metadata(&dest_file).is_ok();
+                    if fs::symlink_metadata(&dest_file).is_ok() {
+                        let bak_name = format!("{}.mse-bak-{}", clean_name, uuid::Uuid::new_v4());
+                        let bak_path = launcher_security::safe_subpath(&target_dir, &bak_name)?;
+                        fs::rename(&dest_file, &bak_path).map_err(|e| {
+                            LauncherErrorPayload::file_system(format!(
+                                "Gagal mencadangkan berkas lama: {}",
+                                e
+                            ))
+                        })?;
+                        created_artifacts.push(RollbackArtifact::RestoreFile {
+                            parent: target_dir.clone(),
+                            original: dest_file.clone(),
+                            backup: bak_path.clone(),
+                        });
+                        deferred_removals.push(DeferredRemoval::File {
+                            parent: target_dir.clone(),
+                            path: bak_path,
+                        });
+                    } else {
+                        created_artifacts.push(RollbackArtifact::File {
+                            parent: target_dir.clone(),
+                            path: dest_file.clone(),
+                        });
+                    }
 
                     self.downloader
                         .download_all(
@@ -670,20 +755,14 @@ impl ContentService {
                         )
                         .await
                         .map_err(|e| map_cancel_err(&cancel_flag, e))?;
-
-                    if !existed_before {
-                        created_artifacts.push(RollbackArtifact::File {
-                            parent: target_dir.clone(),
-                            path: dest_file,
-                        });
-                    }
                 }
 
-                if let Some(pos) = instance
-                    .content
-                    .iter()
-                    .position(|c| c.provider == v.provider && c.project_id == v.project_id)
-                {
+                if let Some(pos) = instance.content.iter().position(|c| {
+                    c.provider == v.provider
+                        && c.project_id == v.project_id
+                        && (entry.content_type != ContentType::Datapack
+                            || c.world_folder == recorded_world_folder)
+                }) {
                     let old_entry = instance.content.remove(pos);
                     if entry.content_type == ContentType::World {
                         if old_entry.world_folder != recorded_world_folder {
@@ -704,18 +783,21 @@ impl ContentService {
                                 }
                             }
                         }
-                    } else if old_entry.file_name != clean_name {
-                        // Queue stale JAR removal until metadata persistence succeeds.
+                    } else if old_entry.file_name != clean_name || old_entry.disabled == Some(true)
+                    {
+                        // Queue stale JAR / .disabled file removal until metadata persistence succeeds.
                         if let Ok(clean_old) =
                             launcher_security::validate_single_filename(old_entry.file_name.trim())
                         {
-                            if let Ok(old_file) =
-                                launcher_security::safe_subpath(&target_dir, clean_old)
-                            {
-                                deferred_removals.push(DeferredRemoval::File {
-                                    parent: target_dir.clone(),
-                                    path: old_file,
-                                });
+                            if old_entry.file_name != clean_name {
+                                if let Ok(old_file) =
+                                    launcher_security::safe_subpath(&target_dir, clean_old)
+                                {
+                                    deferred_removals.push(DeferredRemoval::File {
+                                        parent: target_dir.clone(),
+                                        path: old_file,
+                                    });
+                                }
                             }
                             if let Ok(old_disabled) = launcher_security::safe_subpath(
                                 &target_dir,
@@ -756,6 +838,27 @@ impl ContentService {
                     RollbackArtifact::Dir { parent, path } => {
                         let _ = launcher_security::safe_remove_dir_all_within(&parent, &path);
                     }
+                    RollbackArtifact::RestoreFile {
+                        parent,
+                        original,
+                        backup,
+                    } => {
+                        if fs::symlink_metadata(&original).is_ok() {
+                            let _ = launcher_security::safe_remove_file_within(&parent, &original);
+                        }
+                        let _ = fs::rename(&backup, &original);
+                    }
+                    RollbackArtifact::RestoreDir {
+                        parent,
+                        original,
+                        backup,
+                    } => {
+                        if fs::symlink_metadata(&original).is_ok() {
+                            let _ =
+                                launcher_security::safe_remove_dir_all_within(&parent, &original);
+                        }
+                        let _ = fs::rename(&backup, &original);
+                    }
                 }
             }
             return Err(err);
@@ -781,25 +884,30 @@ impl ContentService {
         provider: ContentProviderId,
         project_id: &str,
     ) -> Result<Instance, LauncherErrorPayload> {
+        self.remove_with_world(instance_id, provider, project_id, None)
+    }
+
+    pub fn remove_with_world(
+        &self,
+        instance_id: &str,
+        provider: ContentProviderId,
+        project_id: &str,
+        world_id: Option<&str>,
+    ) -> Result<Instance, LauncherErrorPayload> {
         validate_instance_id(instance_id)?;
         let mut instance = self.instances.get(instance_id)?;
         let inst_dir = launcher_security::safe_subpath(&self.paths.instances_dir, instance_id)?;
         let mc_dir = inst_dir.join("minecraft");
 
-        if let Some(pos) = instance
-            .content
-            .iter()
-            .position(|c| c.provider == provider && c.project_id == project_id)
-        {
+        let norm_world = world_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(pos) = instance.content.iter().position(|c| {
+            c.provider == provider
+                && c.project_id == project_id
+                && (norm_world.is_none() || c.world_folder.as_deref() == norm_world)
+        }) {
             let entry = instance.content.remove(pos);
-            let folder = match Self::content_folder(
-                &mc_dir,
-                entry.content_type,
-                entry.world_folder.as_deref(),
-            ) {
-                Ok(f) => f,
-                Err(_) => mc_dir.join("mods"),
-            };
+            let folder =
+                Self::content_folder(&mc_dir, entry.content_type, entry.world_folder.as_deref())?;
 
             if entry.content_type == ContentType::World {
                 if let Some(ref wf) = entry.world_folder {
@@ -916,15 +1024,21 @@ impl ContentService {
         if !saves_dir.exists() {
             return Ok(worlds);
         }
+        launcher_security::ensure_descendants_no_symlink(&self.paths.instances_dir, &saves_dir)?;
 
         let entries = fs::read_dir(&saves_dir).map_err(|e| {
             LauncherErrorPayload::file_system(format!("Gagal membaca saves: {}", e))
         })?;
 
         for entry in entries.flatten() {
-            if entry.path().is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() && !ft.is_symlink() {
                 let level_dat = entry.path().join("level.dat");
-                if level_dat.exists() {
+                if fs::symlink_metadata(&level_dat)
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                {
                     let folder_name = entry.file_name().to_string_lossy().to_string();
                     worlds.push(SavedWorld {
                         folder: folder_name.clone(),
@@ -989,7 +1103,7 @@ impl ContentService {
             .map(
                 |(provider, project_id, current_version_id, filter)| async move {
                     let versions = self.versions(provider, &project_id, filter).await.ok()?;
-                    let latest = versions.first()?;
+                    let latest = versions.iter().find(|v| v.download_url.is_some())?;
                     if latest.id != current_version_id {
                         Some(ContentUpdateInfo {
                             provider,

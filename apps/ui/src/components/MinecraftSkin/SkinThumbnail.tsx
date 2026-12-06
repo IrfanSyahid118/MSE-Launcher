@@ -41,8 +41,24 @@ export function SkinThumbnail({
     if (!context) return
 
     const image = new Image()
+    if (skinUrl.startsWith('http://') || skinUrl.startsWith('https://')) {
+      image.crossOrigin = 'anonymous'
+    }
     image.onload = () => {
       if (cancelled) return
+      const isLegacy = image.naturalHeight * 2 === image.naturalWidth
+      const normCanvas = document.createElement('canvas')
+      normCanvas.width = 64
+      normCanvas.height = 64
+      const normCtx = normCanvas.getContext('2d')
+      if (!normCtx) return
+      normCtx.imageSmoothingEnabled = false
+      normCtx.drawImage(image, 0, 0, 64, isLegacy ? 32 : 64)
+      if (isLegacy) {
+        normCtx.drawImage(normCanvas, 40, 16, 16, 16, 32, 48, 16, 16)
+        normCtx.drawImage(normCanvas, 0, 16, 16, 16, 16, 48, 16, 16)
+      }
+
       const unit = pixel
       canvas.width = 16 * unit
       canvas.height = 32 * unit
@@ -74,7 +90,7 @@ export function SkinThumbnail({
       const drawRegions = (regions: Region[]): void => {
         for (const region of regions) {
           context.drawImage(
-            image,
+            normCanvas,
             region.sx,
             region.sy,
             region.sw,
@@ -88,7 +104,9 @@ export function SkinThumbnail({
       }
 
       drawRegions(base)
-      drawRegions(overlay)
+      if (!isLegacy) {
+        drawRegions(overlay)
+      }
     }
     image.onerror = () => {
       if (!cancelled) setBroken(true)

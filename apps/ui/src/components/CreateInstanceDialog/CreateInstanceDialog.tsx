@@ -194,13 +194,17 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
   }, [modpackVersionsQuery.data, hideRelease, hideBeta, hideAlpha])
 
   useEffect(() => {
-    if (
-      modpackVersions.length > 0 &&
-      (!selectedVersionId || !modpackVersions.some((v) => v.id === selectedVersionId))
-    ) {
+    if (modpackVersionsQuery.isLoading) return
+    if (modpackVersions.length === 0) {
+      if (selectedVersionId !== null) {
+        setSelectedVersionId(null)
+      }
+      return
+    }
+    if (!selectedVersionId || !modpackVersions.some((v) => v.id === selectedVersionId)) {
       setSelectedVersionId(modpackVersions[0]?.id ?? null)
     }
-  }, [modpackVersions, selectedVersionId])
+  }, [modpackVersions, modpackVersionsQuery.isLoading, selectedVersionId])
 
   useEffect(() => {
     if (open && !wasOpen.current) {
@@ -213,6 +217,9 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
       setModpackSearch('')
       setSelectedModpack(null)
       setSelectedVersionId(null)
+      setHideRelease(false)
+      setHideBeta(false)
+      setHideAlpha(false)
       setInstallTaskId(null)
     }
     wasOpen.current = open
@@ -228,7 +235,7 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
     if (!open || loaderType === 'vanilla' || !version) {
       return
     }
-    const list = support?.[loaderType as 'fabric' | 'quilt' | 'forge']
+    const list = support?.[loaderType as 'fabric' | 'quilt' | 'forge' | 'neoforge']
     if (list && !list.includes(version)) {
       setLoaderType('vanilla')
       setLoaderVersion('')
@@ -237,6 +244,11 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
 
   useEffect(() => {
     if (!installTaskId) return
+    if (!useAppStore.getState().installJobs.some((j) => j.taskId === installTaskId)) {
+      setInstallTaskId(null)
+      onOpenChange(false)
+      return
+    }
     const offDone = window.launcher.on('task:done', ({ taskId: id }) => {
       if (id !== installTaskId) return
       setInstallTaskId(null)
@@ -346,7 +358,7 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
       <form onSubmit={handleSubmit} className={styles.form} data-testid="create-instance-form">
         {/* Source Navigation Stepper */}
         <div className={styles.stepperRow}>
-          <div className={styles.sourceTabs} role="tablist">
+          <div className={styles.sourceTabs} role="tablist" aria-label={t('instances.create')}>
             <button
               type="button"
               className={`${styles.sourceTab} ${source === 'vanilla' ? styles.sourceTabActive : ''}`}
@@ -355,6 +367,14 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
               onClick={() => {
                 setSource('vanilla')
                 setSelectedModpack(null)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault()
+                  setSource('modrinth')
+                  setSelectedModpack(null)
+                  setSelectedVersionId(null)
+                }
               }}
             >
               <Box size={16} aria-hidden />
@@ -370,6 +390,18 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                 setSelectedModpack(null)
                 setSelectedVersionId(null)
               }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault()
+                  setSource('curseforge')
+                  setSelectedModpack(null)
+                  setSelectedVersionId(null)
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault()
+                  setSource('vanilla')
+                  setSelectedModpack(null)
+                }
+              }}
             >
               <Compass size={16} aria-hidden />
               <span>{t('createInstance.modrinthModpack')}</span>
@@ -383,6 +415,14 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                 setSource('curseforge')
                 setSelectedModpack(null)
                 setSelectedVersionId(null)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') {
+                  e.preventDefault()
+                  setSource('modrinth')
+                  setSelectedModpack(null)
+                  setSelectedVersionId(null)
+                }
               }}
             >
               <Flame size={16} aria-hidden />
@@ -440,6 +480,7 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                     className={styles.searchInput}
                     value={versionSearch}
                     placeholder={t('createInstance.filterVersionsPlaceholder')}
+                    aria-label={t('createInstance.filterVersionsPlaceholder')}
                     onChange={(e) => setVersionSearch(e.target.value)}
                   />
                 </div>
@@ -606,6 +647,7 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                     className={styles.searchInput}
                     value={modpackSearch}
                     placeholder={t('createInstance.searchModpacksPlaceholder')}
+                    aria-label={t('createInstance.searchModpacksPlaceholder')}
                     onChange={(e) => setModpackSearch(e.target.value)}
                   />
                 </div>
@@ -620,6 +662,10 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                     <div style={{ textAlign: 'center', padding: '24px', color: 'var(--text-tertiary)' }}>
                       <Spinner size={24} style={{ margin: '0 auto 8px auto' }} />
                       <span>{t('createInstance.loadingModpacks')}</span>
+                    </div>
+                  ) : modpackSearchQuery.isError ? (
+                    <div style={{ textAlign: 'center', padding: '24px', color: 'var(--text-tertiary)' }} role="alert">
+                      <span>{t('error.unknown')}</span>
                     </div>
                   ) : modpackSearchQuery.data?.items.length === 0 ? (
                     <div style={{ textAlign: 'center', padding: '24px', color: 'var(--text-tertiary)' }}>
@@ -658,7 +704,11 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                             <div>
                               <div style={{ fontWeight: 600, fontSize: '13px' }}>{pack.title}</div>
                               <div style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>
-                                {pack.description?.slice(0, 60)}...
+                                {pack.description
+                                  ? pack.description.length > 60
+                                    ? `${pack.description.slice(0, 60)}...`
+                                    : pack.description
+                                  : t('createInstance.noDescription')}
                               </div>
                             </div>
                           </div>
@@ -691,8 +741,11 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                     />
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      <label className={styles.settingLabel}>{t('createInstance.selectVersion')}</label>
+                      <label htmlFor="create-instance-modpack-version" className={styles.settingLabel}>
+                        {t('createInstance.selectVersion')}
+                      </label>
                       <GlassSelect
+                        id="create-instance-modpack-version"
                         value={selectedVersionId ?? ''}
                         onValueChange={(val) => setSelectedVersionId(val)}
                         options={modpackVersions.map((v) => ({

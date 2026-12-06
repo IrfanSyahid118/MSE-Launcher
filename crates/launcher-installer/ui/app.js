@@ -244,18 +244,30 @@ $('mode-standard').addEventListener('click', () => setInstallMode('install'))
 $('mode-portable').addEventListener('click', () => setInstallMode('portable'))
 
 $('btn-browse').addEventListener('click', async () => {
-  const current = $('path-input').value.trim()
-  const picked = await invoke('installer_pick_folder', {
-    initialPath: current || null,
-    title: t().folderDialogTitle,
-  })
-  if (picked) {
-    $('path-input').value = picked
-    if (appState.installMode === 'portable') {
-      appState.portableDir = picked
-    } else {
-      appState.installDir = picked
+  const browseBtn = $('btn-browse')
+  const startBtn = $('btn-start-install')
+  browseBtn.disabled = true
+  startBtn.disabled = true
+  try {
+    const current = $('path-input').value.trim()
+    const picked = await invoke('installer_pick_folder', {
+      initialPath: current || null,
+      title: t().folderDialogTitle,
+    })
+    if (picked) {
+      $('path-input').value = picked
+      if (appState.installMode === 'portable') {
+        appState.portableDir = picked
+      } else {
+        appState.installDir = picked
+      }
     }
+  } catch (err) {
+    $('error-message').textContent = String(err)
+    showView('view-error')
+  } finally {
+    browseBtn.disabled = false
+    startBtn.disabled = false
   }
 })
 
@@ -315,13 +327,22 @@ $('btn-start-uninstall').addEventListener('click', async () => {
 })
 
 $('btn-finish').addEventListener('click', async () => {
-  const shouldLaunch =
-    appState.mode === 'install' &&
-    $('chk-launch-after').checked &&
-    Boolean(appState.installedExePath)
-  await invoke('installer_launch_and_exit', {
-    exePath: shouldLaunch ? appState.installedExePath : null,
-  })
+  const finishBtn = $('btn-finish')
+  finishBtn.disabled = true
+  try {
+    const shouldLaunch =
+      appState.mode === 'install' &&
+      $('chk-launch-after').checked &&
+      Boolean(appState.installedExePath)
+    await invoke('installer_launch_and_exit', {
+      exePath: shouldLaunch ? appState.installedExePath : null,
+    })
+  } catch (err) {
+    $('error-message').textContent = String(err)
+    showView('view-error')
+  } finally {
+    finishBtn.disabled = false
+  }
 })
 
 init().catch((err) => {

@@ -159,8 +159,11 @@ pub async fn search_modrinth(
     }
 
     let facets_json = serde_json::to_string(&facets).unwrap_or_else(|_| "[]".into());
-    let offset = (query.page.saturating_sub(1) * query.page_size).to_string();
-    let limit = query.page_size.to_string();
+    let clamped_page_size = query.page_size.clamp(1, 100);
+    let offset = (query.page.saturating_sub(1))
+        .saturating_mul(clamped_page_size)
+        .to_string();
+    let limit = clamped_page_size.to_string();
     let index = match query.sort {
         Some(ContentSort::Relevance) => "relevance",
         Some(ContentSort::Downloads) => "downloads",

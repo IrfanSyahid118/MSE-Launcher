@@ -3,9 +3,11 @@ import type { ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   Check,
   Compass,
+  ExternalLink,
   PackagePlus,
   Search,
 } from 'lucide-react'
@@ -19,13 +21,14 @@ import type {
 import { isVersionCompatibleWithMinecraft } from '@mc/shared'
 import { useI18n } from '../../i18n'
 import {
+  useContentPlan,
   useContentSearch,
   useContentVersions,
   useContentWorlds,
   useInstallContent,
   useIntegrations,
 } from '../../api/queries'
-import { errorMessage } from '../../api/launcher'
+import { errorMessage, invoke } from '../../api/launcher'
 import { registerInstallTask } from '../../api/task-registration'
 import { useAppStore } from '../../stores/app-store'
 import { GlassButton } from '../GlassButton/GlassButton'
@@ -187,7 +190,12 @@ export function InstanceDownloader({
           return false
         }
       } else if (type === 'mod' && instance.loader.type !== 'vanilla') {
-        if (v.loaders.length > 0 && !v.loaders.includes(instance.loader.type)) {
+        const expectedLoader = instance.loader.type
+        if (
+          v.loaders.length > 0 &&
+          !v.loaders.includes(expectedLoader) &&
+          !(expectedLoader === 'quilt' && v.loaders.includes('fabric'))
+        ) {
           return false
         }
       }
@@ -198,7 +206,11 @@ export function InstanceDownloader({
       const typeRank: Record<string, number> = { release: 3, beta: 2, alpha: 1 }
       const rankDiff = (typeRank[b.versionType] ?? 0) - (typeRank[a.versionType] ?? 0)
       if (rankDiff !== 0) return rankDiff
-      return Date.parse(b.publishedAt) - Date.parse(a.publishedAt)
+      const parsedA = Date.parse(a.publishedAt)
+      const parsedB = Date.parse(b.publishedAt)
+      const timeA = Number.isNaN(parsedA) ? 0 : parsedA
+      const timeB = Number.isNaN(parsedB) ? 0 : parsedB
+      return timeB - timeA
     })
   }, [
     versionsQuery.data,
@@ -216,15 +228,41 @@ export function InstanceDownloader({
         if (curr && compatibleVersions.some((v) => v.id === curr)) {
           return curr
         }
-        return compatibleVersions[0]?.id ?? null
+        const preferred =
+          compatibleVersions.find((v) => v.downloadUrl !== null) ?? compatibleVersions[0]
+        return preferred?.id ?? null
       })
     } else {
       setSelectedVersionId(null)
     }
   }, [compatibleVersions])
 
+  const selectedVersion = useMemo(
+    () => compatibleVersions.find((v) => v.id === selectedVersionId) ?? null,
+    [compatibleVersions, selectedVersionId],
+  )
+  const planQuery = useContentPlan(
+    selectedProject ? instance.id : null,
+    selectedProject?.provider ?? 'modrinth',
+    selectedVersionId,
+    isDatapack && worldId ? worldId : null,
+  )
+  const plan = planQuery.data
+  const blockedDependencies = (plan?.dependencies ?? []).filter((d) => !d.downloadable)
+  const isTargetBlocked =
+    selectedVersion?.downloadUrl === null || Boolean(plan?.target && !plan.target.downloadable)
+  const isDistributionBlocked = isTargetBlocked || blockedDependencies.length > 0
+  const curseForgeUrl =
+    selectedProject?.provider === 'curseforge'
+      ? `https://www.curseforge.com/projects/${selectedProject.id}`
+      : null
+
   useEffect(() => {
     if (!installTaskId) return
+    if (!useAppStore.getState().installJobs.some((j) => j.taskId === installTaskId)) {
+      setInstallTaskId(null)
+      return
+    }
     const offDone = window.launcher.on('task:done', ({ taskId }) => {
       if (taskId === installTaskId) {
         setInstallTaskId(null)
@@ -241,11 +279,13 @@ export function InstanceDownloader({
     }
   }, [installTaskId])
 
-  const installedProjectIds = useMemo(() => {
-    return new Set((instance.content ?? []).map((c) => c.projectId))
+  const installedProjectKeys = useMemo(() => {
+    return new Set((instance.content ?? []).map((c) => `${c.provider}:${c.projectId}`))
   }, [instance.content])
 
-  const isSelectedInstalled = selectedProject ? installedProjectIds.has(selectedProject.id) : false
+  const isSelectedInstalled = selectedProject
+    ? installedProjectKeys.has(`${selectedProject.provider}:${selectedProject.id}`)
+    : false
 
   const iconKey = (item: ContentProjectSummary): string => `${item.provider}:${item.id}`
   const markIconFailed = (item: ContentProjectSummary): void => {
@@ -300,6 +340,7 @@ export function InstanceDownloader({
             <input
               type="text"
               className={styles.searchInput}
+              aria-label={t('common.search')}
               placeholder={t('instance.downloader.searchSimple', {
                 type:
                   type === 'mod'
@@ -411,10 +452,10 @@ export function InstanceDownloader({
               </span>
               <span style={{ textTransform: 'capitalize' }}>{provider}</span>
             </div>
-            <div className={styles.itemList} role="listbox">
+            <div className={styles.itemList} role="listbox" aria-label={t('browse.title')}>
               {items.map((item) => {
                 const isSelected = selectedProject?.id === item.id
-                const isInstalled = installedProjectIds.has(item.id)
+                const isInstalled = installedProjectKeys.has(iconKey(item))
                 return (
                   <button
                     key={item.id}
@@ -450,7 +491,7 @@ export function InstanceDownloader({
                       <div className={styles.itemMeta}>
                         <span>{item.slug}</span>
                         <span>•</span>
-                        <span>{formatCount(item.downloads)} unduhan</span>
+                        <span>{t('browse.downloadsCount', { count: formatCount(item.downloads) })}</span>
                       </div>
                     </div>
                   </button>
@@ -501,8 +542,12 @@ export function InstanceDownloader({
                   />
                   {versionsQuery.isLoading ? (
                     <div className={styles.noVersionsHint}>
-                      <Spinner size={13} /> Memuat versi cocok…
+                      <Spinner size={13} /> {t('common.loading')}
                     </div>
+                  ) : versionsQuery.isError ? (
+                    <p className={styles.noVersionsHint} role="alert">
+                      {t('error.unknown')}
+                    </p>
                   ) : compatibleVersions.length > 0 ? (
                     <GlassSelect
                       id="downloader-version-select"
@@ -511,7 +556,10 @@ export function InstanceDownloader({
                       options={compatibleVersions.map((v) => ({
                         value: v.id,
                         label: v.versionNumber,
-                        badge: v.versionType.toUpperCase(),
+                        badge:
+                          v.downloadUrl === null
+                            ? `${v.versionType.toUpperCase()} • ${t('browse.versionBlockedBadge')}`
+                            : v.versionType.toUpperCase(),
                       }))}
                       placeholder={t('browse.version')}
                       disabled={installTaskId !== null}
@@ -556,6 +604,52 @@ export function InstanceDownloader({
                   </div>
                 ) : null}
 
+                {isDistributionBlocked && selectedProject ? (
+                  <div className={styles.blockedNotice} data-testid="downloader-distribution-blocked">
+                    <AlertTriangle size={14} aria-hidden />
+                    <div>
+                      <p className={styles.blockedText}>
+                        {!isTargetBlocked && blockedDependencies.length > 0
+                          ? t('browse.blockedDependencyHint', {
+                              deps: blockedDependencies
+                                .map((d) => d.version.fileName)
+                                .join(', '),
+                            })
+                          : t('browse.blockedHint')}
+                      </p>
+                      <div className={styles.blockedActions}>
+                        {curseForgeUrl ? (
+                          <GlassButton
+                            size="sm"
+                            variant="outline"
+                            icon={<ExternalLink size={12} aria-hidden />}
+                            onClick={() => {
+                              void invoke('shell:openExternal', { url: curseForgeUrl }).catch(
+                                () => undefined,
+                              )
+                            }}
+                          >
+                            {t('browse.openInCurseForge')}
+                          </GlassButton>
+                        ) : null}
+                        {selectedProject.provider === 'curseforge' ? (
+                          <GlassButton
+                            size="sm"
+                            variant="primary"
+                            onClick={() => {
+                              setProvider('modrinth')
+                              setText(selectedProject.title)
+                              setSelectedProject(null)
+                            }}
+                          >
+                            {t('browse.searchInModrinth')}
+                          </GlassButton>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
                 {/* Progress / Install Action */}
                 <div className={styles.detailActionArea}>
                   {installTaskId !== null && installProgress ? (
@@ -578,6 +672,9 @@ export function InstanceDownloader({
                       disabled={
                         !selectedVersionId ||
                         compatibleVersions.length === 0 ||
+                        planQuery.isLoading ||
+                        planQuery.isError ||
+                        isDistributionBlocked ||
                         (isDatapack && !worldId) ||
                         installMutation.isPending ||
                         installTaskId !== null

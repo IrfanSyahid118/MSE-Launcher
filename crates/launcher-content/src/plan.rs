@@ -140,16 +140,47 @@ pub(crate) async fn build_install_plan_with_bases(
                         } else {
                             filter.clone()
                         };
-                        match list_modrinth_versions_with_base(
+                        let mut dep_versions_res = list_modrinth_versions_with_base(
                             http,
                             modrinth_base,
                             dep_proj_id,
                             &dep_filter,
                         )
-                        .await
+                        .await;
+                        if dep_versions_res
+                            .as_ref()
+                            .is_ok_and(|versions| versions.is_empty())
+                            && dep_filter.loader.as_deref() == Some("quilt")
                         {
+                            let mut fabric_filter = dep_filter.clone();
+                            fabric_filter.loader = Some("fabric".to_string());
+                            if let Ok(fabric_versions) = list_modrinth_versions_with_base(
+                                http,
+                                modrinth_base,
+                                dep_proj_id,
+                                &fabric_filter,
+                            )
+                            .await
+                            {
+                                if !fabric_versions.is_empty() {
+                                    dep_versions_res = Ok(fabric_versions);
+                                }
+                            }
+                        }
+                        match dep_versions_res {
                             Ok(dep_versions) => {
-                                if let Some(best) = dep_versions.first() {
+                                if let Some((_, best)) =
+                                    dep_versions.iter().enumerate().min_by_key(|(idx, v)| {
+                                        let has_url = v.files.iter().any(|f| !f.url.is_empty());
+                                        let release_rank = match v.version_type.as_str() {
+                                            "release" => 0u8,
+                                            "beta" => 1,
+                                            "alpha" => 2,
+                                            _ => 3,
+                                        };
+                                        (u8::from(!has_url), release_rank, *idx)
+                                    })
+                                {
                                     match mr_to_version(best) {
                                         Ok(dep_ver) => {
                                             let dep_type = get_modrinth_project_with_base(
@@ -263,29 +294,53 @@ pub(crate) async fn build_install_plan_with_bases(
                     } else {
                         filter.clone()
                     };
-                    match list_curseforge_versions_with_base(
+                    let mut files_res = list_curseforge_versions_with_base(
                         http,
                         curseforge_base,
                         cf_api_key,
                         &dep.mod_id.to_string(),
                         &dep_filter,
                     )
-                    .await
+                    .await;
+                    if files_res.as_ref().is_ok_and(|files| {
+                        files.is_empty() || files.iter().all(|f| f.download_url.is_none())
+                    }) && dep_filter.loader.as_deref() == Some("quilt")
                     {
+                        let mut fabric_filter = dep_filter.clone();
+                        fabric_filter.loader = Some("fabric".to_string());
+                        if let Ok(fabric_files) = list_curseforge_versions_with_base(
+                            http,
+                            curseforge_base,
+                            cf_api_key,
+                            &dep.mod_id.to_string(),
+                            &fabric_filter,
+                        )
+                        .await
+                        {
+                            if fabric_files.iter().any(|f| f.download_url.is_some())
+                                || files_res.as_ref().is_ok_and(|files| files.is_empty())
+                            {
+                                files_res = Ok(fabric_files);
+                            }
+                        }
+                    }
+                    match files_res {
                         Ok(files) => {
-                            if let Some(best) = files.first() {
+                            if let Some((_, best)) =
+                                files.iter().enumerate().min_by_key(|(idx, f)| {
+                                    let release_rank = match f.release_type {
+                                        1 => 0u8,
+                                        2 => 1,
+                                        3 => 2,
+                                        _ => 3,
+                                    };
+                                    (u8::from(f.download_url.is_none()), release_rank, *idx)
+                                })
+                            {
                                 let dep_ver = cf_to_version(best);
-                                let dep_type = get_curseforge_content_type_with_base(
-                                    http,
-                                    curseforge_base,
-                                    cf_api_key,
-                                    &dep.mod_id.to_string(),
-                                )
-                                .await
-                                .unwrap_or(ContentType::Mod);
                                 dependencies.push(ContentPlanEntry {
                                     downloadable: dep_ver.download_url.is_some(),
-                                    content_type: dep_type,
+                                    content_type: dep_type_hint,
                                     version: dep_ver,
                                 });
                             } else {

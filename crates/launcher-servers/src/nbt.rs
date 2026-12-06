@@ -344,12 +344,12 @@ impl NbtWriter {
     }
 
     fn write_string(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let len = bytes.len().min(u16::MAX as usize);
-        self.write_u16(len as u16);
-        if let Some(slice) = bytes.get(..len) {
-            self.out.extend_from_slice(slice);
+        let mut end = s.len().min(u16::MAX as usize);
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
         }
+        self.write_u16(end as u16);
+        self.out.extend_from_slice(&s.as_bytes()[..end]);
     }
 
     fn write_payload(&mut self, tag: &NbtTag) -> Result<(), LauncherErrorPayload> {

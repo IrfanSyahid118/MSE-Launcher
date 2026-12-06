@@ -786,7 +786,10 @@ where
             LauncherErrorPayload::invalid_input(format!("Format modrinth.index.json rusak: {}", e))
         })?;
 
-        let name = instance_name.unwrap_or(&index.name).trim();
+        let name = instance_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(index.name.trim());
         let minecraft_version = index
             .dependencies
             .get("minecraft")
@@ -794,7 +797,11 @@ where
             .ok_or_else(|| {
                 LauncherErrorPayload::invalid_input("Versi Minecraft tidak ditemukan pada modpack.")
             })?;
+        launcher_security::validate_safe_single_component(&minecraft_version)?;
         let loader = parse_loader_from_modrinth(&index.dependencies);
+        if let Some(ref lv) = loader.version {
+            launcher_security::validate_safe_single_component(lv)?;
+        }
 
         let (new_inst, instance_guard, modpack_entry) = create_pending_modpack_instance(
             paths,
@@ -897,8 +904,12 @@ where
             LauncherErrorPayload::invalid_input(format!("Format manifest.json rusak: {}", e))
         })?;
 
-        let name = instance_name.unwrap_or(&manifest.name).trim();
+        let name = instance_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(manifest.name.trim());
         let minecraft_version = manifest.minecraft.version.clone();
+        launcher_security::validate_safe_single_component(&minecraft_version)?;
         let loader = manifest
             .minecraft
             .mod_loaders
@@ -910,6 +921,9 @@ where
                 loader_type: LoaderType::Vanilla,
                 version: None,
             });
+        if let Some(ref lv) = loader.version {
+            launcher_security::validate_safe_single_component(lv)?;
+        }
 
         let (new_inst, instance_guard, modpack_entry) = create_pending_modpack_instance(
             paths,
@@ -931,26 +945,6 @@ where
         for file_ref in manifest.files {
             check_modpack_cancelled(&cancel_flag)?;
             let proj_id_str = file_ref.project_id.to_string();
-            let content_type = if let Some(&cached) = cf_types_cache.get(&file_ref.project_id) {
-                cached
-            } else {
-                let resolved = get_curseforge_content_type_with_base(
-                    http,
-                    curseforge_base,
-                    cf_api_key,
-                    &proj_id_str,
-                )
-                .await
-                .unwrap_or(ContentType::Mod);
-                cf_types_cache.insert(file_ref.project_id, resolved);
-                resolved
-            };
-            let target_dir = match content_type {
-                ContentType::Resourcepack => mc_dir.join("resourcepacks"),
-                ContentType::Shader => mc_dir.join("shaderpacks"),
-                ContentType::Datapack => mc_dir.join("datapacks"),
-                _ => mc_dir.join("mods"),
-            };
 
             match get_curseforge_file_with_base(
                 http,
@@ -972,6 +966,37 @@ where
                             ));
                             continue;
                         }
+                    };
+                    let content_type =
+                        if let Some(&cached) = cf_types_cache.get(&file_ref.project_id) {
+                            cached
+                        } else {
+                            match get_curseforge_content_type_with_base(
+                                http,
+                                curseforge_base,
+                                cf_api_key,
+                                &proj_id_str,
+                            )
+                            .await
+                            {
+                                Ok(resolved) => {
+                                    cf_types_cache.insert(file_ref.project_id, resolved);
+                                    resolved
+                                }
+                                Err(e) => {
+                                    failed_mods.push(format!(
+                                        "{}:{} ({})",
+                                        file_ref.project_id, file_ref.file_id, e.message
+                                    ));
+                                    continue;
+                                }
+                            }
+                        };
+                    let target_dir = match content_type {
+                        ContentType::Resourcepack => mc_dir.join("resourcepacks"),
+                        ContentType::Shader => mc_dir.join("shaderpacks"),
+                        ContentType::Datapack => mc_dir.join("datapacks"),
+                        _ => mc_dir.join("mods"),
                     };
                     let dest = safe_modpack_file_path(&target_dir, &cv.file_name)?;
                     items.push(DownloadTask {
@@ -1021,7 +1046,11 @@ where
             )));
         }
 
-        let overrides_name = manifest.overrides.trim();
+        let overrides_name = manifest
+            .overrides
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/');
         let overrides = if overrides_name.is_empty() {
             unpacked_dir.join("overrides")
         } else {
@@ -1083,7 +1112,6 @@ where
     }
 
     if !download_items.is_empty() {
-        let total_mods = download_items.len() as u32;
         let on_p_mods = on_progress.clone();
         on_progress("Mengunduh berkas mod...", 2, 3);
 
@@ -1108,7 +1136,7 @@ where
                     } else {
                         "Mengunduh mod...".to_string()
                     };
-                    on_p_mods(&msg, p.completed_files as u32, total_mods.max(1));
+                    on_p_mods(&msg, 2, 3);
                 },
                 Arc::clone(&cancel_flag),
             )

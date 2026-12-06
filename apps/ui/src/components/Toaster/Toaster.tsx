@@ -38,8 +38,8 @@ function ToastCard({ toast, dismissLabel }: ToastCardProps): ReactNode {
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.98 }}
       transition={{ duration: reducedMotion ? 0 : 0.18, ease: 'easeOut' }}
-      role="status"
-      aria-live="polite"
+      role={toast.tone === 'error' ? 'alert' : 'status'}
+      aria-live={toast.tone === 'error' ? 'assertive' : 'polite'}
     >
       <Icon size={16} className={styles.icon} aria-hidden />
       <span className={styles.message}>{toast.message}</span>

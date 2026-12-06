@@ -21,8 +21,8 @@ function formatCount(value: number): string {
 
 export function ContentCard({ item, onInstall, installLabel }: ContentCardProps): ReactNode {
   const { t } = useI18n()
-  const [iconBroken, setIconBroken] = useState(false)
-  const showIcon = item.iconUrl !== null && !iconBroken
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null)
+  const showIcon = item.iconUrl !== null && brokenUrl !== item.iconUrl
 
   return (
     <article className={styles.card} data-testid="content-card">
@@ -36,7 +36,7 @@ export function ContentCard({ item, onInstall, installLabel }: ContentCardProps)
             height={60}
             loading="lazy"
             decoding="async"
-            onError={() => setIconBroken(true)}
+            onError={() => setBrokenUrl(item.iconUrl)}
           />
         ) : (
           <span className={styles.iconFallback} aria-hidden>

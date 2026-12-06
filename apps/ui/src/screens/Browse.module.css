@@ -807,9 +807,14 @@
   color: var(--color-brand-highlight);
 }
 
-.iconButton:hover {
+.iconButton:hover:not(:disabled) {
   background: var(--accent-soft);
   scale: 1.12;
+}
+
+.iconButton:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* Detail versi */

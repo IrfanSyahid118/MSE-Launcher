@@ -1,20 +1,25 @@
 import { z } from 'zod'
 import { contentProviderIdSchema, contentTypeSchema, loaderTypeSchema } from './instance'
 
-const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$/i
 const minecraftVersionSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).min(1).max(64)
 const projectIdSchema = z.string().trim().min(1).max(512)
 const instanceIdSchema = z
   .string()
   .regex(/^[A-Za-z0-9._-]+$/)
   .min(1)
-  .max(64)
+  .max(128)
   .refine(
-    (value) => value !== '.' && value !== '..' && !WINDOWS_RESERVED_NAME.test(value),
+    (value) =>
+      value !== '.' &&
+      value !== '..' &&
+      !value.startsWith('.') &&
+      !value.endsWith('.') &&
+      !WINDOWS_RESERVED_NAME.test(value),
     'ID instance tidak valid.',
   )
 
-/** Nama folder world: tanpa pemisah path, bukan `.` atau `..` atau nama perangkat Windows. */
+/** Nama folder world: tanpa pemisah path, bukan `.` atau `..`, tanpa spasi/titik tepi atau nama perangkat Windows. */
 const worldFolderSchema = z
   .string()
   .min(1)
@@ -23,6 +28,8 @@ const worldFolderSchema = z
     (value) =>
       value !== '.' &&
       value !== '..' &&
+      value === value.trim() &&
+      !value.endsWith('.') &&
       !value.includes('/') &&
       !value.includes('\\') &&
       !WINDOWS_RESERVED_NAME.test(value),
@@ -98,7 +105,7 @@ export const installModpackRequestSchema = z.object({
   versionId: z.string().min(1).max(64),
   instanceName: z.string().trim().min(1).max(64).optional(),
   projectId: z.string().min(1).max(64).optional(),
-  iconUrl: z.string().url().max(2048).optional(),
+  iconUrl: z.string().url().max(2048).nullish(),
 })
 
 export const contentCheckUpdatesRequestSchema = z.object({

@@ -189,6 +189,7 @@ pub struct LaunchService {
     instances: InstancesStore,
     accounts: AccountsStore,
     secrets: SecretStore,
+    auth: launcher_auth::MicrosoftAuthService,
     running: Arc<RwLock<HashMap<String, LaunchSlot>>>,
     next_launch_token: Arc<AtomicU64>,
 }
@@ -206,6 +207,11 @@ impl LaunchService {
         accounts: AccountsStore,
         secrets: SecretStore,
     ) -> Self {
+        let auth = launcher_auth::MicrosoftAuthService::new(
+            paths.clone(),
+            accounts.clone(),
+            secrets.clone(),
+        );
         Self {
             paths,
             versions,
@@ -216,9 +222,15 @@ impl LaunchService {
             instances,
             accounts,
             secrets,
+            auth,
             running: Arc::new(RwLock::new(HashMap::new())),
             next_launch_token: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn with_auth_service(mut self, auth: launcher_auth::MicrosoftAuthService) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub async fn is_running(&self, instance_id: &str) -> bool {
@@ -378,16 +390,18 @@ impl LaunchService {
             if account.tokens.is_none() {
                 let secret_key = format!("tokens:{}", account.id);
                 if let Some(secret_data) = self.secrets.get(&secret_key).await {
-                    if let Ok(tokens) =
+                    let tokens =
                         serde_json::from_str::<launcher_types::AccountTokens>(&secret_data)
-                    {
-                        account.tokens = Some(tokens);
-                    } else {
-                        account.tokens = Some(launcher_types::AccountTokens {
-                            access_token: secret_data.clone(),
-                            refresh_token: secret_data,
-                        });
-                    }
+                            .map_err(|_| {
+                                LauncherErrorPayload::auth_failed(
+                                    "Token sesi akun Microsoft korup atau tidak valid. Silakan masuk kembali.",
+                                )
+                            })?;
+                    account.tokens = Some(tokens);
+                } else {
+                    return Err(LauncherErrorPayload::auth_failed(
+                        "Token sesi akun Microsoft tidak ditemukan. Silakan masuk kembali.",
+                    ));
                 }
             }
 
@@ -403,13 +417,14 @@ impl LaunchService {
             };
 
             if needs_refresh {
-                let auth_service = launcher_auth::MicrosoftAuthService::new(
-                    self.paths.clone(),
-                    self.accounts.clone(),
-                    self.secrets.clone(),
-                );
-                account = auth_service.refresh_session(&account).await?;
+                account = self.auth.refresh_session(&account).await?;
             }
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(LauncherErrorPayload::new(
+                launcher_types::ErrorCode::Cancelled,
+                "Peluncuran dibatalkan oleh pengguna.",
+            ));
         }
 
         on_progress(make_stage_progress(
@@ -477,6 +492,13 @@ impl LaunchService {
                 loader_java_path.as_deref(),
             )
             .await?;
+
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(LauncherErrorPayload::new(
+                launcher_types::ErrorCode::Cancelled,
+                "Peluncuran dibatalkan oleh pengguna.",
+            ));
+        }
 
         let version_tasks = self.versions.build_version_download_tasks(&detail)?;
         let total_version_tasks = version_tasks.len();
@@ -627,6 +649,13 @@ impl LaunchService {
             )
             .await?;
 
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(LauncherErrorPayload::new(
+                launcher_types::ErrorCode::Cancelled,
+                "Peluncuran dibatalkan oleh pengguna.",
+            ));
+        }
+
         let classpath = assemble_classpath(&detail, &self.paths);
         let mut cp_parts = Vec::with_capacity(classpath.len());
         for p in &classpath {
@@ -737,8 +766,6 @@ impl LaunchService {
 
         final_args.extend(collect_jvm_args(&instance, &settings));
 
-        final_args.push(format!("-Djava.library.path={}", natives_dir_str));
-
         let mut game_args = Vec::new();
 
         let current_os = if cfg!(target_os = "windows") {
@@ -770,6 +797,13 @@ impl LaunchService {
             for p in parts {
                 game_args.push(crate::args::replace_variables(p, &vars));
             }
+        }
+
+        if !final_args
+            .iter()
+            .any(|a| a.starts_with("-Djava.library.path="))
+        {
+            final_args.push(format!("-Djava.library.path={}", natives_dir_str));
         }
 
         if !final_args
@@ -962,10 +996,8 @@ impl LaunchService {
                 skin_source
                     .split_once(',')
                     .and_then(|(_, b64)| decode_base64(b64))
-            } else if skin_source.starts_with("http://") || skin_source.starts_with("https://") {
-                read_cached_skin()
             } else {
-                None
+                read_cached_skin()
             }
         } else {
             read_cached_skin()
@@ -1017,10 +1049,6 @@ impl LaunchService {
                 .unwrap_or(false);
             let has_custom_skin = account_owned.skin_url.is_some() || cached_skin_exists;
 
-            if has_custom_skin {
-                this.prepare_skin_resourcepack(&account_owned, &game_dir_owned);
-            }
-
             let has_csl_mod = loader_type != launcher_types::LoaderType::Vanilla
                 && std::fs::read_dir(game_dir_owned.join("mods"))
                     .map(|entries| {
@@ -1043,6 +1071,19 @@ impl LaunchService {
                 .await?;
         }
 
+        if has_custom_skin {
+            let this = self.clone();
+            let account_owned = account.clone();
+            let game_dir_owned = game_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                this.prepare_skin_resourcepack(&account_owned, &game_dir_owned);
+            })
+            .await
+            .map_err(|e| {
+                LauncherErrorPayload::internal(format!("Gagal membangun resource pack skin: {}", e))
+            })?;
+        }
+
         Ok(())
     }
 
@@ -1060,27 +1101,43 @@ impl LaunchService {
         let model_str = if is_slim { "slim" } else { "default" };
 
         launcher_security::validate_instance_id(&account.id)?;
-        launcher_security::validate_single_filename(&account.username)?;
+        let username_ok = launcher_security::validate_single_filename(&account.username).is_ok();
 
         let csl_dir = game_dir.join("CustomSkinLoader");
         let local_skins_dir = csl_dir.join("LocalSkin").join("skins");
         let local_capes_dir = csl_dir.join("LocalSkin").join("capes");
-        let user_skin_path = launcher_security::safe_subpath(
-            &local_skins_dir,
-            &format!("{}.png", account.username),
-        )?;
-        let user_skin_lower_path = launcher_security::safe_subpath(
-            &local_skins_dir,
-            &format!("{}.png", account.username.to_lowercase()),
-        )?;
-        let target_cape = launcher_security::safe_subpath(
-            &local_capes_dir,
-            &format!("{}.png", account.username),
-        )?;
-        let target_cape_lower = launcher_security::safe_subpath(
-            &local_capes_dir,
-            &format!("{}.png", account.username.to_lowercase()),
-        )?;
+        let user_skin_path = if username_ok {
+            Some(launcher_security::safe_subpath(
+                &local_skins_dir,
+                &format!("{}.png", account.username),
+            )?)
+        } else {
+            None
+        };
+        let user_skin_lower_path = if username_ok {
+            Some(launcher_security::safe_subpath(
+                &local_skins_dir,
+                &format!("{}.png", account.username.to_lowercase()),
+            )?)
+        } else {
+            None
+        };
+        let target_cape = if username_ok {
+            Some(launcher_security::safe_subpath(
+                &local_capes_dir,
+                &format!("{}.png", account.username),
+            )?)
+        } else {
+            None
+        };
+        let target_cape_lower = if username_ok {
+            Some(launcher_security::safe_subpath(
+                &local_capes_dir,
+                &format!("{}.png", account.username.to_lowercase()),
+            )?)
+        } else {
+            None
+        };
 
         let skins_dir = self.paths.root.join("skins");
         let cached_skin =
@@ -1107,15 +1164,23 @@ impl LaunchService {
                     launcher_security::ensure_dir_within(&game_dir_owned, &local_capes_dir, false)?;
 
                     let copy_skin_targets = |src: &std::path::Path| {
-                        let _ = std::fs::copy(src, &user_skin_path);
-                        let _ = std::fs::copy(src, &user_skin_lower_path);
+                        if let Some(ref p) = user_skin_path {
+                            let _ = std::fs::copy(src, p);
+                        }
+                        if let Some(ref p) = user_skin_lower_path {
+                            let _ = std::fs::copy(src, p);
+                        }
                         let _ = std::fs::copy(src, local_skins_dir.join("Steve.png"));
                         let _ = std::fs::copy(src, local_skins_dir.join("Alex.png"));
                         let _ = std::fs::copy(src, local_skins_dir.join("default.png"));
                     };
                     let write_skin_targets = |bytes: &[u8]| {
-                        let _ = std::fs::write(&user_skin_path, bytes);
-                        let _ = std::fs::write(&user_skin_lower_path, bytes);
+                        if let Some(ref p) = user_skin_path {
+                            let _ = std::fs::write(p, bytes);
+                        }
+                        if let Some(ref p) = user_skin_lower_path {
+                            let _ = std::fs::write(p, bytes);
+                        }
                         let _ = std::fs::write(local_skins_dir.join("Steve.png"), bytes);
                         let _ = std::fs::write(local_skins_dir.join("Alex.png"), bytes);
                         let _ = std::fs::write(local_skins_dir.join("default.png"), bytes);
@@ -1173,9 +1238,12 @@ impl LaunchService {
         let _ = need_cape_download;
 
         if let Some(https_url) = need_skin_download {
+            let dl_dest = user_skin_path
+                .clone()
+                .unwrap_or_else(|| local_skins_dir.join("default.png"));
             let task = launcher_download::DownloadTask {
                 url: https_url,
-                destination: user_skin_path.clone(),
+                destination: dl_dest.clone(),
                 expected_sha1: None,
                 expected_sha256: None,
                 expected_size: None,
@@ -1189,13 +1257,28 @@ impl LaunchService {
                     return Err(err);
                 }
             }
-            let user_skin_path_chk = user_skin_path.clone();
+            let user_skin_path_chk = dl_dest;
             let user_skin_lower_chk = user_skin_lower_path.clone();
             let local_skins_dir_chk = local_skins_dir.clone();
+            let cached_skin_chk = cached_skin.clone();
+            let skins_dir_chk = skins_dir.clone();
+            let root_dir_chk = self.paths.root.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if user_skin_path_chk.exists() {
                     if is_valid_csl_png_file(&user_skin_path_chk) {
-                        let _ = std::fs::copy(&user_skin_path_chk, &user_skin_lower_chk);
+                        if launcher_security::ensure_dir_within(&root_dir_chk, &skins_dir_chk, true)
+                            .is_ok()
+                            && launcher_security::ensure_descendants_no_symlink(
+                                &skins_dir_chk,
+                                &cached_skin_chk,
+                            )
+                            .is_ok()
+                        {
+                            let _ = std::fs::copy(&user_skin_path_chk, &cached_skin_chk);
+                        }
+                        if let Some(ref p) = user_skin_lower_chk {
+                            let _ = std::fs::copy(&user_skin_path_chk, p);
+                        }
                         let _ = std::fs::copy(
                             &user_skin_path_chk,
                             local_skins_dir_chk.join("Steve.png"),
@@ -1226,6 +1309,24 @@ impl LaunchService {
             let model_str = model_str.to_string();
             let account_cape = account_cape.clone();
             tokio::task::spawn_blocking(move || {
+                let write_cape_targets = |bytes: &[u8]| {
+                    if let Some(ref p) = target_cape {
+                        let _ = std::fs::write(p, bytes);
+                    }
+                    if let Some(ref p) = target_cape_lower {
+                        let _ = std::fs::write(p, bytes);
+                    }
+                    let _ = std::fs::write(local_capes_dir.join("default.png"), bytes);
+                };
+                let copy_cape_targets = |src: &std::path::Path| {
+                    if let Some(ref p) = target_cape {
+                        let _ = std::fs::copy(src, p);
+                    }
+                    if let Some(ref p) = target_cape_lower {
+                        let _ = std::fs::copy(src, p);
+                    }
+                    let _ = std::fs::copy(src, local_capes_dir.join("default.png"));
+                };
                 let cached_cape_ok = cached_cape.exists()
                     && launcher_security::ensure_descendants_no_symlink(&skins_dir, &cached_cape)
                         .is_ok();
@@ -1236,17 +1337,12 @@ impl LaunchService {
                         if let Some((_, b64)) = cape_source.split_once(',') {
                             if let Some(bytes) = decode_base64(b64) {
                                 if is_valid_csl_png_bytes(&bytes) {
-                                    let _ = std::fs::write(&target_cape, &bytes);
-                                    let _ = std::fs::write(&target_cape_lower, &bytes);
-                                    let _ =
-                                        std::fs::write(local_capes_dir.join("default.png"), &bytes);
+                                    write_cape_targets(&bytes);
                                 }
                             }
                         }
                     } else if cached_cape_ok {
-                        let _ = std::fs::copy(&cached_cape, &target_cape);
-                        let _ = std::fs::copy(&cached_cape, &target_cape_lower);
-                        let _ = std::fs::copy(&cached_cape, local_capes_dir.join("default.png"));
+                        copy_cape_targets(&cached_cape);
                     } else if cape_source.starts_with("https://")
                         || cape_source.starts_with("http://")
                     {
@@ -1257,9 +1353,7 @@ impl LaunchService {
                         });
                     }
                 } else if cached_cape_ok {
-                    let _ = std::fs::copy(&cached_cape, &target_cape);
-                    let _ = std::fs::copy(&cached_cape, &target_cape_lower);
-                    let _ = std::fs::copy(&cached_cape, local_capes_dir.join("default.png"));
+                    copy_cape_targets(&cached_cape);
                 }
 
                 // Preserve existing CustomSkinLoader.json so user customizations stay intact.
@@ -1310,9 +1404,12 @@ impl LaunchService {
         };
 
         if let Some(https_url) = cape_download_url {
+            let cape_dest = target_cape
+                .clone()
+                .unwrap_or_else(|| local_capes_dir.join("default.png"));
             let task = launcher_download::DownloadTask {
                 url: https_url,
-                destination: target_cape.clone(),
+                destination: cape_dest.clone(),
                 expected_sha1: None,
                 expected_sha256: None,
                 expected_size: None,
@@ -1326,13 +1423,15 @@ impl LaunchService {
                     return Err(err);
                 }
             }
-            let target_cape_chk = target_cape.clone();
+            let target_cape_chk = cape_dest;
             let target_cape_lower_chk = target_cape_lower.clone();
             let local_capes_dir_chk = local_capes_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if target_cape_chk.exists() {
                     if is_valid_csl_png_file(&target_cape_chk) {
-                        let _ = std::fs::copy(&target_cape_chk, &target_cape_lower_chk);
+                        if let Some(ref p) = target_cape_lower_chk {
+                            let _ = std::fs::copy(&target_cape_chk, p);
+                        }
                         let _ = std::fs::copy(
                             &target_cape_chk,
                             local_capes_dir_chk.join("default.png"),
@@ -1387,16 +1486,7 @@ impl LaunchService {
             return self.java.validate(global_custom);
         }
 
-        let java_installations = self.java.detect();
         if settings.java.prefer_managed {
-            if let Some(managed) = java_installations
-                .iter()
-                .find(|j| j.managed && j.major_version == required_major)
-                .cloned()
-            {
-                return Ok(managed);
-            }
-
             if cancelled.load(Ordering::Relaxed) {
                 return Err(LauncherErrorPayload::new(
                     launcher_types::ErrorCode::Cancelled,
@@ -1405,17 +1495,9 @@ impl LaunchService {
             }
 
             let (base, span, stage_idx) = progress_range;
-            on_progress(make_stage_progress(
-                format!("Mengunduh runtime Java {} resmi Mojang...", required_major),
-                Some(format!(
-                    "Mengambil manifes Java {} dari Mojang...",
-                    required_major
-                )),
-                base,
-                stage_idx,
-            ));
-
             let on_prog_java = Arc::clone(on_progress);
+            let started_download = Arc::new(AtomicBool::new(false));
+            let started_flag = Arc::clone(&started_download);
             return self
                 .java
                 .ensure(
@@ -1423,6 +1505,20 @@ impl LaunchService {
                     java_component,
                     &self.downloader,
                     move |p| {
+                        if !started_flag.swap(true, Ordering::Relaxed) {
+                            on_prog_java(make_stage_progress(
+                                format!(
+                                    "Mengunduh runtime Java {} resmi Mojang...",
+                                    required_major
+                                ),
+                                Some(format!(
+                                    "Mengambil manifes Java {} dari Mojang...",
+                                    required_major
+                                )),
+                                base,
+                                stage_idx,
+                            ));
+                        }
                         on_prog_java(scaled_download_progress(
                             &format!("Mengunduh runtime Java {}", required_major),
                             "runtime/",
@@ -1437,6 +1533,10 @@ impl LaunchService {
                 .await;
         }
 
+        let java_svc = self.java.clone();
+        let java_installations = tokio::task::spawn_blocking(move || java_svc.detect())
+            .await
+            .map_err(|e| LauncherErrorPayload::internal(format!("Deteksi Java gagal: {}", e)))?;
         if let Some(matching) = java_installations
             .iter()
             .find(|j| !j.managed && j.major_version == required_major)

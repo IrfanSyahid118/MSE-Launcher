@@ -4,18 +4,24 @@ use serde_json::json;
 use tauri::Emitter;
 
 #[tauri::command]
-pub fn java_detect(
-    state: tauri::State<AppState>,
+pub async fn java_detect(
+    state: tauri::State<'_, AppState>,
 ) -> Result<Vec<JavaInstallation>, LauncherErrorPayload> {
-    Ok(state.java.detect())
+    let java = state.java.clone();
+    tokio::task::spawn_blocking(move || java.detect())
+        .await
+        .map_err(|e| LauncherErrorPayload::internal(format!("Task deteksi Java gagal: {e}")))
 }
 
 #[tauri::command]
-pub fn java_validate(
-    state: tauri::State<AppState>,
+pub async fn java_validate(
+    state: tauri::State<'_, AppState>,
     path: String,
 ) -> Result<JavaInstallation, LauncherErrorPayload> {
-    state.java.validate(&path)
+    let java = state.java.clone();
+    tokio::task::spawn_blocking(move || java.validate(&path))
+        .await
+        .map_err(|e| LauncherErrorPayload::internal(format!("Task validasi Java gagal: {e}")))?
 }
 
 #[tauri::command]
@@ -30,9 +36,10 @@ pub async fn java_ensure(
     let java_service = state.java.clone();
     let downloader = state.downloader.clone();
     let cancelled = crate::commands::launch::register_task(&task_id);
+    let task_guard = crate::commands::launch::ActiveTaskGuard::new(task_id.clone());
 
     tokio::spawn(async move {
-        let _guard = crate::commands::launch::ActiveTaskGuard::new(task_id_clone.clone());
+        let _guard = task_guard;
         let app_prog = app_clone.clone();
         let tid_prog = task_id_clone.clone();
         let progress_cb = move |p: launcher_download::DownloadProgress| {

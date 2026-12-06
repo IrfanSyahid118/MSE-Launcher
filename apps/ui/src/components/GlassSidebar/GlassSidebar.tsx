@@ -94,10 +94,10 @@ export function GlassSidebar(): ReactNode {
 
         <RailLink to="/console" label={t('nav.console')} testId="nav-console">
           {(isActive) => (
-            <>
+            <span className={styles.iconWrapper}>
               <ListTree size={19} strokeWidth={isActive ? 2.2 : 1.9} aria-hidden />
               {isGameRunning ? <span className={styles.livePulse} /> : null}
-            </>
+            </span>
           )}
         </RailLink>
       </div>

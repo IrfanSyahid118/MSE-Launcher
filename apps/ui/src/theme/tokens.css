@@ -228,7 +228,7 @@
   --accent-glow: rgba(0, 175, 92, 0.22);
   --accent-border: rgba(0, 175, 92, 0.3);
   --accent-ring: rgba(0, 175, 92, 0.25);
-  --on-accent: #101714;
+  --on-accent: #ffffff;
 
   --play-gradient: #111111;
   --play-from: #00af5c;
@@ -236,7 +236,7 @@
   --play-hover-gradient: #000000;
   --play-shadow: 0 8px 24px rgba(0, 175, 92, 0.25), 0 2px 6px rgba(0, 0, 0, 0.1);
   --play-highlight: rgba(255, 255, 255, 0.4);
-  --on-play: #101714;
+  --on-play: #ffffff;
 
   --success: #00af5c;
   --success-soft: rgba(0, 175, 92, 0.1);

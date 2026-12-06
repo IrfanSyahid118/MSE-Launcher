@@ -34,7 +34,7 @@ const PARALLEL_MAX = 16
 
 type Category = 'appearance' | 'language' | 'java' | 'downloads' | 'discord'
 
-const APP_VERSION = '1.2.1-beta'
+const APP_VERSION = '1.2.2-beta'
 
 function platformLabel(): string {
   const agent = navigator.userAgent
@@ -66,6 +66,10 @@ export function Settings(): ReactNode {
   const [customJvmArgsInput, setCustomJvmArgsInput] = useState(settings?.java.customJvmArgs ?? '')
   const customPathDirtyRef = useRef(false)
   const customJvmArgsDirtyRef = useRef(false)
+  const customJvmArgsRef = useRef(customJvmArgsInput)
+  customJvmArgsRef.current = customJvmArgsInput
+  const updateSettingsMutateRef = useRef(updateSettings.mutate)
+  updateSettingsMutateRef.current = updateSettings.mutate
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateCheckedOnce, setUpdateCheckedOnce] = useState(false)
@@ -117,6 +121,15 @@ export function Settings(): ReactNode {
       setCustomJvmArgsInput(settings.java.customJvmArgs ?? '')
     }
   }, [settings, totalMb])
+
+  useEffect(() => {
+    return () => {
+      if (customJvmArgsDirtyRef.current) {
+        customJvmArgsDirtyRef.current = false
+        updateSettingsMutateRef.current({ java: { customJvmArgs: customJvmArgsRef.current } })
+      }
+    }
+  }, [])
 
   if (!settings) {
     return null
@@ -532,9 +545,10 @@ export function Settings(): ReactNode {
                 ) : javaQuery.data && javaQuery.data.length > 0 ? (
                   <ul className={styles.runtimeList} data-testid="java-runtimes-list">
                     {javaQuery.data.map((runtime) => {
-                      const isSelected =
-                        settings.java.customPath === runtime.path ||
-                        (settings.java.preferManaged && runtime.managed)
+                      const hasCustomPath = Boolean(settings.java.customPath?.trim())
+                      const isSelected = hasCustomPath
+                        ? settings.java.customPath === runtime.path
+                        : settings.java.preferManaged && runtime.managed
                       return (
                         <li key={runtime.path} className={styles.runtimeItem}>
                           <span className={styles.runtimeText}>
@@ -590,7 +604,7 @@ export function Settings(): ReactNode {
                       setCustomPathInput(event.target.value)
                     }}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter' && customPathInput.trim()) {
+                      if (event.key === 'Enter' && customPathInput.trim() && !validateJava.isPending) {
                         validateJava.mutate(customPathInput.trim(), {
                           onSuccess: (result) => {
                             customPathDirtyRef.current = false
@@ -750,8 +764,8 @@ export function Settings(): ReactNode {
               </div>
 
               <div className={styles.field}>
-                <div className={styles.row}>
-                  <div className={styles.rowInfo}>
+                <div className={styles.switchRow}>
+                  <div className={styles.switchText}>
                     <span className={styles.fieldLabel}>{t('settings.discordEnabled')}</span>
                     <p className={styles.rowHint}>{t('settings.discordEnabledHint')}</p>
                   </div>
@@ -768,8 +782,8 @@ export function Settings(): ReactNode {
                   <div className={styles.divider} />
 
                   <div className={styles.field}>
-                    <div className={styles.row}>
-                      <div className={styles.rowInfo}>
+                    <div className={styles.switchRow}>
+                      <div className={styles.switchText}>
                         <span className={styles.fieldLabel}>{t('settings.discordShowIdle')}</span>
                         <p className={styles.rowHint}>{t('settings.discordShowIdleHint')}</p>
                       </div>
@@ -782,8 +796,8 @@ export function Settings(): ReactNode {
                   </div>
 
                   <div className={styles.field}>
-                    <div className={styles.row}>
-                      <div className={styles.rowInfo}>
+                    <div className={styles.switchRow}>
+                      <div className={styles.switchText}>
                         <span className={styles.fieldLabel}>{t('settings.discordShowPlaying')}</span>
                         <p className={styles.rowHint}>{t('settings.discordShowPlayingHint')}</p>
                       </div>

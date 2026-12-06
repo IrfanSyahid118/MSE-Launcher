@@ -144,7 +144,8 @@
     transform var(--dur-fast) var(--ease-out);
 }
 
-.railItem:hover .tooltip {
+.railItem:hover .tooltip,
+.railItem:focus-visible .tooltip {
   opacity: 1;
   transform: translateY(-50%) translateX(0);
 }

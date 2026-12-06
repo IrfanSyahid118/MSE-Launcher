@@ -145,7 +145,7 @@
   height: 32px;
   padding: 0 14px;
   border-radius: var(--radius-control);
-  background: var(--color-brand-primary, #10b981);
+  background: var(--green-fill);
   border: 1px solid transparent;
   color: #ffffff;
   font-size: 12.5px;
@@ -183,7 +183,7 @@
   height: 38px;
   border-radius: var(--radius-control);
   background: var(--surface-raised);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--divider);
   color: var(--text-primary);
   padding: 0 12px;
   font-size: 13px;

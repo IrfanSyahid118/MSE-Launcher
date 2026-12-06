@@ -316,8 +316,9 @@ fn parse_manifest_result(
     };
 
     let latest_version = manifest.version.trim_start_matches(['v', 'V']).to_string();
-    let update_available =
-        is_newer_version(current_version, &latest_version) && download_url.is_some();
+    let update_available = is_newer_version(current_version, &latest_version)
+        && download_url.is_some()
+        && is_valid_sha256_hex(sha256.as_deref());
 
     Some(UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -490,8 +491,9 @@ async fn build_release_fallback_result(
         Some(a) => try_fetch_companion_sha256(http, release, &a.name).await,
         None => None,
     };
-    let update_available =
-        is_newer_version(current_version, &latest_version) && download_url.is_some();
+    let update_available = is_newer_version(current_version, &latest_version)
+        && download_url.is_some()
+        && is_valid_sha256_hex(sha256.as_deref());
 
     UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -580,14 +582,19 @@ pub async fn updater_check(
 
     *state.verified_update.write().await = None;
 
-    let resp = http
+    let resp = match http
         .request(reqwest::Method::GET, RELEASES_API_URL)?
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| {
-            LauncherErrorPayload::network(format!("Gagal memeriksa pembaruan dari GitHub: {e}"))
-        })?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(LauncherErrorPayload::network(format!(
+                "Gagal memeriksa pembaruan dari GitHub: {e}"
+            )));
+        }
+    };
 
     let status = resp.status();
     if status.as_u16() == 404 {
@@ -784,6 +791,19 @@ fn apply_downloaded_update(
     _current_exe: Option<&Path>,
     _can_replace_in_place: bool,
 ) -> Result<(), LauncherErrorPayload> {
+    let lower_name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if lower_name.ends_with(".deb")
+        || lower_name.ends_with(".rpm")
+        || lower_name.ends_with(".tar.gz")
+    {
+        return Err(LauncherErrorPayload::invalid_input(
+            "Format paket (.deb/.rpm/.tar.gz) tidak dapat dijalankan langsung. Silakan pasang berkas pembaruan secara manual.",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -810,8 +830,8 @@ pub async fn updater_install(
     state: tauri::State<'_, AppState>,
     download_url: String,
     asset_name: String,
-    _sha256: Option<String>,
-    _size_bytes: Option<u64>,
+    sha256: Option<String>,
+    size_bytes: Option<u64>,
 ) -> Result<serde_json::Value, LauncherErrorPayload> {
     let requested_url = validate_update_url(&download_url)?;
     let requested_asset = validate_asset_filename(&asset_name)?;
@@ -910,12 +930,28 @@ pub async fn updater_install(
 
     let task_id_clone = task_id.clone();
     let cancelled = crate::commands::launch::register_task(&task_id);
+    let task_guard = crate::commands::launch::ActiveTaskGuard::new(task_id.clone());
     let downloader = state.downloader.clone();
     let app_clone = app.clone();
     let download_url_str = verified_url.to_string();
 
+    if let Some(req_sha) = sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !req_sha.eq_ignore_ascii_case(&verified_sha256) {
+            return Err(LauncherErrorPayload::invalid_input(
+                "Checksum SHA-256 pembaruan tidak cocok dengan manifes terverifikasi.",
+            ));
+        }
+    }
+    if let (Some(req_size), Some(ver_size)) = (size_bytes, verified_size) {
+        if req_size != ver_size {
+            return Err(LauncherErrorPayload::invalid_input(
+                "Ukuran berkas pembaruan tidak cocok dengan manifes terverifikasi.",
+            ));
+        }
+    }
+
     tokio::spawn(async move {
-        let _guard = crate::commands::launch::ActiveTaskGuard::new(task_id_clone.clone());
+        let _guard = task_guard;
 
         let initial_total = verified_size.unwrap_or(1);
         let _ = app_clone.emit(
@@ -965,6 +1001,7 @@ pub async fn updater_install(
             current_exe.as_deref(),
             can_replace_in_place,
         ) {
+            let _ = std::fs::remove_file(&destination);
             let _ = app_clone.emit("task:error", super::task_error_payload(&task_id_clone, &e));
             return;
         }

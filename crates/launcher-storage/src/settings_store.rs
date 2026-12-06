@@ -20,12 +20,30 @@ impl SettingsStore {
         }
     }
 
+    fn normalize_settings(settings: &mut Settings) {
+        settings.downloads.parallelism = settings.downloads.parallelism.clamp(1, 16);
+        settings.memory.default_max_mb = settings.memory.default_max_mb.clamp(512, 262_144);
+        settings.memory.default_min_mb = settings
+            .memory
+            .default_min_mb
+            .clamp(256, settings.memory.default_max_mb);
+    }
+
     fn load_from_disk(paths: &DataPaths) -> (Settings, Option<String>) {
         match read_json_file::<Settings>(&paths.settings_file) {
-            Ok(Some(s)) => (s, None),
+            Ok(Some(mut s)) => {
+                Self::normalize_settings(&mut s);
+                (s, None)
+            }
             Ok(None) => {
                 let default_settings = Settings::default();
-                let _ = write_json_atomic(&paths.settings_file, &default_settings);
+                if let Err(e) = write_json_atomic(&paths.settings_file, &default_settings) {
+                    tracing::warn!(
+                        "Gagal menulis settings.json default ke {:?}: {}",
+                        paths.settings_file,
+                        e.message
+                    );
+                }
                 (default_settings, None)
             }
             Err(e) => {
@@ -51,7 +69,7 @@ impl SettingsStore {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            if self.paths.settings_file.exists() {
+            if std::fs::symlink_metadata(&self.paths.settings_file).is_ok() {
                 return Err(LauncherErrorPayload::file_system(format!(
                     "Menolak menimpa settings.json yang gagal dimuat: {}",
                     reason
@@ -73,8 +91,16 @@ impl SettingsStore {
         }
 
         if let Some(mem) = patch.memory {
-            let max_mb = mem.default_max_mb.unwrap_or(next.memory.default_max_mb);
+            let max_mb = mem
+                .default_max_mb
+                .unwrap_or(next.memory.default_max_mb)
+                .min(262_144);
             let min_mb = mem.default_min_mb.unwrap_or(next.memory.default_min_mb);
+            if min_mb < 256 || max_mb < 512 {
+                return Err(LauncherErrorPayload::invalid_input(
+                    "Alokasi memori minimum minimal 256 MB dan maksimum minimal 512 MB.",
+                ));
+            }
             if min_mb > max_mb {
                 return Err(LauncherErrorPayload::invalid_input(
                     "Alokasi memori minimum tidak boleh lebih besar dari alokasi maksimum.",

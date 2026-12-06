@@ -139,19 +139,27 @@ pub fn enrich_account(acc: &mut Account, skins_dir: &std::path::Path) {
     for c in &mut acc.capes {
         if let Some(rest) = c.url.strip_prefix("http://") {
             c.url = format!("https://{}", rest);
+        } else if !c.url.starts_with("https://") {
+            c.url.clear();
         }
     }
 }
 
 #[tauri::command]
-pub fn accounts_list(state: tauri::State<AppState>) -> Result<Vec<Account>, LauncherErrorPayload> {
-    let mut list = state.accounts.list();
+pub async fn accounts_list(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<Account>, LauncherErrorPayload> {
+    let accounts = state.accounts.clone();
     let skins_dir = state.paths.root.join("skins");
-
-    for acc in &mut list {
-        enrich_account(acc, &skins_dir);
-    }
-    Ok(list)
+    tokio::task::spawn_blocking(move || {
+        let mut list = accounts.list();
+        for acc in &mut list {
+            enrich_account(acc, &skins_dir);
+        }
+        list
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Gagal memuat akun: {}", e)))
 }
 
 #[tauri::command]
@@ -204,8 +212,11 @@ pub(crate) fn update_skin_with_store(
     };
 
     let (cape_bytes, saved_cape) = if let Some(ref cape_data) = req.cape_data {
-        if cape_data.starts_with("data:image/") {
-            let (_, b64) = cape_data.split_once(',').ok_or_else(|| {
+        let trimmed_cape = cape_data.trim();
+        if trimmed_cape.is_empty() {
+            (None, None)
+        } else if trimmed_cape.starts_with("data:image/") {
+            let (_, b64) = trimmed_cape.split_once(',').ok_or_else(|| {
                 LauncherErrorPayload::invalid_input("Format data URL cape tidak valid.")
             })?;
             let bytes = decode_base64(b64).ok_or_else(|| {
@@ -214,8 +225,8 @@ pub(crate) fn update_skin_with_store(
             validate_png_bytes(&bytes)?;
             let data_url = format!("data:image/png;base64,{}", encode_base64(&bytes));
             (Some(bytes), Some(data_url))
-        } else if cape_data.starts_with("https://") || cape_data.starts_with("http://") {
-            (None, Some(cape_data.clone()))
+        } else if trimmed_cape.starts_with("https://") || trimmed_cape.starts_with("http://") {
+            (None, Some(trimmed_cape.to_string()))
         } else {
             return Err(LauncherErrorPayload::invalid_input(
                 "Sumber jubah harus berupa data URL PNG atau URL HTTP(S), bukan path file lokal.",
@@ -233,7 +244,11 @@ pub(crate) fn update_skin_with_store(
 
     if let Some(ref bytes) = cape_bytes {
         write_skin_file_safe(skins_dir, &cape_path, bytes)?;
-    } else {
+    } else if req
+        .cape_data
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
         let _ = launcher_security::safe_remove_file_within(skins_dir, &cape_path);
     }
 
@@ -245,12 +260,15 @@ pub(crate) fn update_skin_with_store(
 }
 
 #[tauri::command]
-pub fn accounts_update_skin(
-    state: tauri::State<AppState>,
+pub async fn accounts_update_skin(
+    state: tauri::State<'_, AppState>,
     req: UpdateAccountSkinRequest,
 ) -> Result<Account, LauncherErrorPayload> {
+    let accounts = state.accounts.clone();
     let skins_dir = state.paths.root.join("skins");
-    update_skin_with_store(&state.accounts, &skins_dir, req)
+    tokio::task::spawn_blocking(move || update_skin_with_store(&accounts, &skins_dir, req))
+        .await
+        .map_err(|e| LauncherErrorPayload::internal(format!("Gagal memperbarui skin: {}", e)))?
 }
 
 #[tauri::command]
@@ -294,7 +312,7 @@ pub async fn auth_complete_microsoft(
         (None, None)
     };
 
-    let account = state
+    let mut account = state
         .auth
         .complete_login_with_cancel(req, cancel_flag)
         .await?;
@@ -307,7 +325,13 @@ pub async fn auth_complete_microsoft(
         });
     }
 
-    Ok(account)
+    let skins_dir = state.paths.root.join("skins");
+    tokio::task::spawn_blocking(move || {
+        enrich_account(&mut account, &skins_dir);
+        account
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Gagal memproses data skin akun: {}", e)))
 }
 
 #[tauri::command]
@@ -371,77 +395,106 @@ fn resolve_skin_bytes_for_account(
 }
 
 #[tauri::command]
-pub fn accounts_install_skin_resource_pack(
-    state: tauri::State<AppState>,
+pub async fn accounts_install_skin_resource_pack(
+    state: tauri::State<'_, AppState>,
     req: InstallSkinResourcePackRequest,
 ) -> Result<InstallSkinResourcePackResult, LauncherErrorPayload> {
     launcher_security::validate_instance_id(&req.account_id)?;
-    let account = state
-        .accounts
-        .get(&req.account_id)
-        .ok_or_else(|| LauncherErrorPayload::not_found("Akun tidak ditemukan."))?;
-
-    let is_slim = account
-        .skin_variant
-        .as_deref()
-        .map(|v| v.eq_ignore_ascii_case("slim"))
-        .unwrap_or(false);
-
+    let accounts = state.accounts.clone();
+    let instances = state.instances.clone();
     let skins_dir = state.paths.root.join("skins");
-    let final_skin_bytes = resolve_skin_bytes_for_account(&skins_dir, &account, is_slim)?;
+    let instances_dir = state.paths.instances_dir.clone();
 
-    let all_instances = state.instances.list()?;
-    let apply_all =
-        req.instance_ids.is_empty() || req.instance_ids.iter().any(|id| id == "all" || id == "*");
+    tokio::task::spawn_blocking(move || {
+        let account = accounts
+            .get(&req.account_id)
+            .ok_or_else(|| LauncherErrorPayload::not_found("Akun tidak ditemukan."))?;
 
-    let target_instances: Vec<_> = if apply_all {
-        all_instances
-    } else {
-        all_instances
-            .into_iter()
-            .filter(|inst| req.instance_ids.contains(&inst.id))
-            .collect()
-    };
+        let is_slim = account
+            .skin_variant
+            .as_deref()
+            .map(|v| v.eq_ignore_ascii_case("slim"))
+            .unwrap_or(false);
 
-    let mut updated_count = 0;
-    let pack_name = "SkinLoader-ResourcePack.zip";
+        let final_skin_bytes = resolve_skin_bytes_for_account(&skins_dir, &account, is_slim)?;
 
-    for inst in target_instances {
-        if launcher_security::validate_instance_id(&inst.id).is_err() {
-            continue;
-        }
-        let Ok(inst_dir) = launcher_security::safe_subpath(&state.paths.instances_dir, &inst.id)
-        else {
-            continue;
+        let all_instances = instances.list()?;
+        let apply_all = req.instance_ids.is_empty()
+            || req.instance_ids.iter().any(|id| id == "all" || id == "*");
+
+        let target_instances: Vec<_> = if apply_all {
+            all_instances
+        } else {
+            all_instances
+                .into_iter()
+                .filter(|inst| req.instance_ids.contains(&inst.id))
+                .collect()
         };
-        let mc_dir = inst_dir.join("minecraft");
-        let rp_dir = mc_dir.join("resourcepacks");
-        let rp_file = rp_dir.join(pack_name);
-        if launcher_security::ensure_descendants_no_symlink(&state.paths.instances_dir, &rp_file)
-            .is_err()
-        {
-            continue;
-        }
 
-        if launcher_archive::build_skin_resourcepack(&final_skin_bytes, &rp_file).is_ok() {
-            let options_file = mc_dir.join("options.txt");
-            if launcher_security::ensure_descendants_no_symlink(
-                &state.paths.instances_dir,
-                &options_file,
-            )
-            .is_ok()
-            {
-                let _ =
-                    launcher_archive::activate_resourcepack_in_options(&options_file, pack_name);
+        let target_total = target_instances.len();
+        let mut updated_count = 0;
+        let mut last_error: Option<LauncherErrorPayload> = None;
+        let pack_name = "SkinLoader-ResourcePack.zip";
+
+        for inst in target_instances {
+            if let Err(e) = launcher_security::validate_instance_id(&inst.id) {
+                last_error = Some(e);
+                continue;
             }
-            updated_count += 1;
-        }
-    }
+            let inst_dir = match launcher_security::safe_subpath(&instances_dir, &inst.id) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    last_error = Some(e);
+                    continue;
+                }
+            };
+            let mc_dir = inst_dir.join("minecraft");
+            let rp_dir = mc_dir.join("resourcepacks");
+            let rp_file = rp_dir.join(pack_name);
+            if let Err(e) =
+                launcher_security::ensure_descendants_no_symlink(&instances_dir, &rp_file)
+            {
+                last_error = Some(e);
+                continue;
+            }
 
-    Ok(InstallSkinResourcePackResult {
-        updated_instances: updated_count,
-        pack_file_name: pack_name.to_string(),
+            match launcher_archive::build_skin_resourcepack(&final_skin_bytes, &rp_file) {
+                Ok(()) => {
+                    let options_file = mc_dir.join("options.txt");
+                    if launcher_security::ensure_descendants_no_symlink(
+                        &instances_dir,
+                        &options_file,
+                    )
+                    .is_ok()
+                    {
+                        let _ = launcher_archive::activate_resourcepack_in_options(
+                            &options_file,
+                            pack_name,
+                        );
+                    }
+                    updated_count += 1;
+                }
+                Err(e) => {
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        if target_total > 0 && updated_count == 0 {
+            if let Some(err) = last_error {
+                return Err(err);
+            }
+        }
+
+        Ok(InstallSkinResourcePackResult {
+            updated_instances: updated_count,
+            pack_file_name: pack_name.to_string(),
+        })
     })
+    .await
+    .map_err(|e| {
+        LauncherErrorPayload::internal(format!("Gagal memasang resource pack skin: {}", e))
+    })?
 }
 
 pub(crate) fn export_skin_resourcepack_to_dir(
@@ -482,17 +535,20 @@ pub(crate) fn export_skin_resourcepack_to_dir(
 }
 
 #[tauri::command]
-pub fn accounts_export_skin_resource_pack(
-    state: tauri::State<AppState>,
+pub async fn accounts_export_skin_resource_pack(
+    state: tauri::State<'_, AppState>,
     account_id: String,
     destination_path: String,
 ) -> Result<String, LauncherErrorPayload> {
-    export_skin_resourcepack_to_dir(
-        &state.paths,
-        &state.accounts,
-        &account_id,
-        &destination_path,
-    )
+    let paths = state.paths.clone();
+    let accounts = state.accounts.clone();
+    tokio::task::spawn_blocking(move || {
+        export_skin_resourcepack_to_dir(&paths, &accounts, &account_id, &destination_path)
+    })
+    .await
+    .map_err(|e| {
+        LauncherErrorPayload::internal(format!("Gagal mengekspor resource pack skin: {}", e))
+    })?
 }
 
 #[tauri::command]

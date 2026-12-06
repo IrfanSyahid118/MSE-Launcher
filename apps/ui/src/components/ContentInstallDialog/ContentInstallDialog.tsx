@@ -3,7 +3,12 @@ import type { ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Check, ExternalLink } from 'lucide-react'
 import { compareMinecraftVersions, isVersionCompatibleWithMinecraft } from '@mc/shared'
-import type { ContentProjectSummary, Instance, LoaderType } from '@mc/shared'
+import type {
+  ContentProjectSummary,
+  ContentProviderId,
+  Instance,
+  LoaderType,
+} from '@mc/shared'
 import { useI18n } from '../../i18n'
 import {
   useContentPlan,
@@ -28,6 +33,7 @@ export interface ContentInstallDialogProps {
   project: ContentProjectSummary
   instance: Instance | null
   initialVersionId?: string | null | undefined
+  onSwitchProvider?: ((provider: ContentProviderId, queryText: string) => void) | undefined
 }
 
 const EMPTY_VERSIONS = 0
@@ -42,6 +48,7 @@ export function ContentInstallDialog({
   project,
   instance,
   initialVersionId = null,
+  onSwitchProvider,
 }: ContentInstallDialogProps): ReactNode {
   const { t } = useI18n()
   const queryClient = useQueryClient()
@@ -104,7 +111,12 @@ export function ContentInstallDialog({
             return false
           }
         } else if (project.type === 'mod' && currentInstance.loader.type !== 'vanilla') {
-          if (v.loaders.length > 0 && !v.loaders.includes(currentInstance.loader.type)) {
+          const expectedLoader = currentInstance.loader.type
+          if (
+            v.loaders.length > 0 &&
+            !v.loaders.includes(expectedLoader) &&
+            !(expectedLoader === 'quilt' && v.loaders.includes('fabric'))
+          ) {
             return false
           }
         }
@@ -143,11 +155,31 @@ export function ContentInstallDialog({
   }, [initialVersionId, project.id])
 
   useEffect(() => {
-    if (!open || versions.length === EMPTY_VERSIONS || selectedVersionId !== null) {
+    if (open) {
+      setHideRelease(false)
+      setHideBeta(false)
+      setHideAlpha(false)
+      setModpackInstanceName(project.title)
+      setWorldId('')
+      setTargetInstanceId(instance?.id ?? '')
+    }
+  }, [open, project.id, project.title, instance?.id])
+
+  useEffect(() => {
+    if (!open || versionsQuery.isLoading) return
+    if (versions.length === 0) {
+      if (selectedVersionId !== null) {
+        setSelectedVersionId(null)
+      }
       return
     }
-    setSelectedVersionId(versions[0]?.id ?? null)
-  }, [open, selectedVersionId, versions])
+    const stillVisible =
+      selectedVersionId !== null && versions.some((v) => v.id === selectedVersionId)
+    if (!stillVisible) {
+      const preferred = versions.find((v) => v.downloadUrl !== null) ?? versions[0]
+      setSelectedVersionId(preferred?.id ?? null)
+    }
+  }, [open, selectedVersionId, versions, versionsQuery.isLoading])
 
   const planQuery = useContentPlan(
     open && !isModpack && currentInstance ? currentInstance.id : null,
@@ -212,9 +244,14 @@ export function ContentInstallDialog({
     )
   }
 
+  const selectedVersion = useMemo(
+    () => versions.find((v) => v.id === selectedVersionId) ?? null,
+    [versions, selectedVersionId],
+  )
   const target = plan?.target.version
   const dependencies = plan?.dependencies ?? []
-  const isTargetBlocked = plan?.target && !plan.target.downloadable
+  const isTargetBlocked =
+    selectedVersion?.downloadUrl === null || Boolean(plan?.target && !plan.target.downloadable)
   const blockedDependencies = dependencies.filter((d) => !d.downloadable)
   const isDistributionBlocked = Boolean(isTargetBlocked || blockedDependencies.length > 0)
   const isWorld = project.type === 'world'
@@ -270,7 +307,7 @@ export function ContentInstallDialog({
               isPending ||
               blocked ||
               !selectedVersionId ||
-              (!isModpack && planQuery.isLoading) ||
+              (!isModpack && (planQuery.isLoading || planQuery.isError)) ||
               (!isModpack && isDistributionBlocked)
             }
             onClick={handleInstall}
@@ -387,7 +424,10 @@ export function ContentInstallDialog({
               options={versions.map((v) => ({
                 value: v.id,
                 label: v.versionNumber,
-                badge: v.versionType.toUpperCase(),
+                badge:
+                  v.downloadUrl === null
+                    ? `${v.versionType.toUpperCase()} • ${t('browse.versionBlockedBadge')}`
+                    : v.versionType.toUpperCase(),
               }))}
               placeholder={t('browse.version')}
               searchable={versions.length > 5}
@@ -468,19 +508,44 @@ export function ContentInstallDialog({
                   <div className={styles.blockedNotice} data-testid="content-distribution-blocked">
                     <AlertTriangle size={14} aria-hidden />
                     <div>
-                      <p className={styles.blockedTitle}>{t('browse.blockedHint')}</p>
-                      {curseForgeUrl ? (
-                        <GlassButton
-                          size="sm"
-                          variant="outline"
-                          icon={<ExternalLink size={12} aria-hidden />}
-                          onClick={() => {
-                            void invoke('shell:openExternal', { url: curseForgeUrl }).catch(() => undefined)
-                          }}
-                        >
-                          {t('browse.openInCurseForge')}
-                        </GlassButton>
-                      ) : null}
+                      <p className={styles.blockedTitle}>
+                        {!isTargetBlocked && blockedDependencies.length > 0
+                          ? t('browse.blockedDependencyHint', {
+                              deps: blockedDependencies
+                                .map((d) => d.version.fileName)
+                                .join(', '),
+                            })
+                          : t('browse.blockedHint')}
+                      </p>
+                      <div className={styles.blockedActions}>
+                        {curseForgeUrl ? (
+                          <GlassButton
+                            size="sm"
+                            variant="outline"
+                            icon={<ExternalLink size={12} aria-hidden />}
+                            onClick={() => {
+                              void invoke('shell:openExternal', { url: curseForgeUrl }).catch(
+                                () => undefined,
+                              )
+                            }}
+                          >
+                            {t('browse.openInCurseForge')}
+                          </GlassButton>
+                        ) : null}
+                        {project.provider === 'curseforge' && onSwitchProvider ? (
+                          <GlassButton
+                            size="sm"
+                            variant="primary"
+                            onClick={() => {
+                              onOpenChange(false)
+                              onSwitchProvider('modrinth', project.title)
+                            }}
+                            data-testid="content-switch-modrinth"
+                          >
+                            {t('browse.searchInModrinth')}
+                          </GlassButton>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
                 ) : null}

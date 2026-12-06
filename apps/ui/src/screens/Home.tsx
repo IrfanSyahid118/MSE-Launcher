@@ -165,8 +165,10 @@ export function Home(): ReactNode {
       result.sort((a, b) => a.name.localeCompare(b.name))
     } else {
       result.sort((a, b) => {
-        const timeA = a.lastPlayedAt ? Date.parse(a.lastPlayedAt) : 0
-        const timeB = b.lastPlayedAt ? Date.parse(b.lastPlayedAt) : 0
+        const parsedA = a.lastPlayedAt ? Date.parse(a.lastPlayedAt) : 0
+        const parsedB = b.lastPlayedAt ? Date.parse(b.lastPlayedAt) : 0
+        const timeA = Number.isNaN(parsedA) ? 0 : parsedA
+        const timeB = Number.isNaN(parsedB) ? 0 : parsedB
         if (timeA !== timeB) return timeB - timeA
         return a.name.localeCompare(b.name)
       })

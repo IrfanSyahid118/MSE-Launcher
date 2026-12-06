@@ -99,7 +99,7 @@ export function LoaderPicker({
           aria-controls={open ? listId : undefined}
           data-testid={`${testId}-trigger`}
         >
-          <span className={styles.triggerName}>{LOADER_LABELS[value]}</span>
+          <span className={styles.triggerName}>{LOADER_LABELS[value] ?? value}</span>
           {triggerStatus ? (
             <span className={styles.triggerStatus}>{triggerStatus}</span>
           ) : null}
@@ -112,7 +112,6 @@ export function LoaderPicker({
           align="start"
           sideOffset={6}
           collisionPadding={16}
-          onOpenAutoFocus={(event) => event.preventDefault()}
         >
           <div
             className={styles.panel}
@@ -146,7 +145,7 @@ export function LoaderPicker({
                   onClick={() => choose(type)}
                   data-testid={`${testId}-option-${type}`}
                 >
-                  <span className={styles.name}>{LOADER_LABELS[type]}</span>
+                  <span className={styles.name}>{LOADER_LABELS[type] ?? type}</span>
                   {status ? (
                     <span
                       className={

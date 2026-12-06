@@ -25,8 +25,8 @@ export function ModpackCard({
   installLabel,
 }: ModpackCardProps): ReactNode {
   const { t } = useI18n()
-  const [iconBroken, setIconBroken] = useState(false)
-  const showIcon = item.iconUrl !== null && !iconBroken
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null)
+  const showIcon = item.iconUrl !== null && brokenUrl !== item.iconUrl
 
   return (
     <article className={styles.card} data-testid="content-card">
@@ -41,7 +41,7 @@ export function ModpackCard({
               height={54}
               loading="lazy"
               decoding="async"
-              onError={() => setIconBroken(true)}
+              onError={() => setBrokenUrl(item.iconUrl)}
             />
           ) : (
             <span className={styles.iconFallback} aria-hidden>

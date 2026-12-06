@@ -8,12 +8,23 @@ pub enum AccountType {
 }
 
 #[derive(
-    Debug, Clone, Serialize, Deserialize, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop,
+    Clone, Serialize, Deserialize, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct AccountTokens {
+    #[serde(alias = "access_token")]
     pub access_token: String,
+    #[serde(alias = "refresh_token")]
     pub refresh_token: String,
+}
+
+impl std::fmt::Debug for AccountTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountTokens")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,7 +48,7 @@ pub struct Account {
     pub created_at: String,
     pub expires_at: Option<String>,
     /// Token hanya boleh hidup di secret store dan memori proses, tidak pernah di serialisasi ke disk maupun IPC.
-    #[serde(skip_serializing)]
+    #[serde(skip)]
     pub tokens: Option<AccountTokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xuid: Option<String>,

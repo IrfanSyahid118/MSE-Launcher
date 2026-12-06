@@ -216,19 +216,46 @@ fn check_not_symlink_if_exists(path: &Path) -> Result<bool, LauncherErrorPayload
     }
 }
 
+fn relative_components_within<'a>(root: &Path, target: &'a Path) -> Option<Vec<Component<'a>>> {
+    let root_comps: Vec<Component<'_>> = root.components().collect();
+    let target_comps: Vec<Component<'a>> = target.components().collect();
+    if target_comps.len() < root_comps.len() {
+        return None;
+    }
+    for (rc, tc) in root_comps.iter().zip(target_comps.iter()) {
+        #[cfg(windows)]
+        let same = match (rc, tc) {
+            (Component::Normal(a), Component::Normal(b)) => a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()),
+            (Component::Prefix(a), Component::Prefix(b)) => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+            _ => rc == tc,
+        };
+        #[cfg(not(windows))]
+        let same = rc == tc;
+        if !same {
+            return None;
+        }
+    }
+    Some(target_comps.into_iter().skip(root_comps.len()).collect())
+}
+
 /// Memverifikasi `root` (jika ada) serta seluruh komponen turunan yang sudah ada di disk hingga `target`
 /// bukanlah symlink maupun NTFS junction/reparse point.
 pub fn ensure_descendants_no_symlink(
     root: &Path,
     target: &Path,
 ) -> Result<(), LauncherErrorPayload> {
-    let rel = target.strip_prefix(root).map_err(|_| {
+    let rel_comps = relative_components_within(root, target).ok_or_else(|| {
         LauncherErrorPayload::invalid_input("Target path berada di luar direktori root.")
     })?;
 
     check_not_symlink_if_exists(root)?;
     let mut curr = root.to_path_buf();
-    for comp in rel.components() {
+    for comp in rel_comps {
         match comp {
             Component::Normal(part) => {
                 curr.push(part);
@@ -288,7 +315,12 @@ pub fn ensure_secure_dir(dir: &Path, private_unix: bool) -> Result<(), LauncherE
             ));
         }
         let perms = fs::Permissions::from_mode(0o700);
-        let _ = fs::set_permissions(dir, perms);
+        fs::set_permissions(dir, perms).map_err(|e| {
+            LauncherErrorPayload::file_system(format!(
+                "Gagal mengatur izin direktori privat: {}",
+                e
+            ))
+        })?;
     }
 
     #[cfg(not(unix))]
@@ -401,17 +433,34 @@ pub fn validate_relative_symlink_target_within(
         LauncherErrorPayload::invalid_input("Lokasi symlink berada di luar direktori target.")
     })?;
 
-    let mut stack: Vec<String> = rel_link
-        .parent()
-        .map(|p| {
-            p.components()
-                .filter_map(|c| match c {
-                    Component::Normal(s) => s.to_str().map(|v| v.to_string()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut stack: Vec<String> = Vec::new();
+    if let Some(parent) = rel_link.parent() {
+        for c in parent.components() {
+            match c {
+                Component::CurDir => {}
+                Component::Normal(s) => {
+                    let s = s.to_str().ok_or_else(|| {
+                        LauncherErrorPayload::invalid_input(
+                            "Jalur symlink mengandung karakter non-UTF-8.",
+                        )
+                    })?;
+                    stack.push(s.to_string());
+                }
+                Component::ParentDir => {
+                    if stack.pop().is_none() {
+                        return Err(LauncherErrorPayload::invalid_input(
+                            "Lokasi symlink berada di luar direktori target.",
+                        ));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(LauncherErrorPayload::invalid_input(
+                        "Lokasi symlink absolut tidak valid.",
+                    ));
+                }
+            }
+        }
+    }
 
     for seg in target.split('/') {
         if seg.is_empty() || seg == "." {
@@ -515,6 +564,11 @@ pub fn validate_data_root_candidate(path: &Path) -> Result<(), LauncherErrorPayl
     {
         let resolved = canonicalize_with_tail(path);
         ensure_disk_or_unix_path(&resolved, true)?;
+        if resolved.parent().is_none() {
+            return Err(LauncherErrorPayload::invalid_input(
+                "Root data launcher tidak boleh menunjuk ke root drive atau root filesystem.",
+            ));
+        }
         let normalized = resolved
             .to_string_lossy()
             .replace('/', "\\")
@@ -557,14 +611,26 @@ pub fn validate_data_root_candidate(path: &Path) -> Result<(), LauncherErrorPayl
 
     #[cfg(not(windows))]
     {
-        let normalized = raw.trim_end_matches('/');
-        let forbidden = [
-            "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc", "/root",
-            "/run", "/sbin", "/sys", "/usr", "/var",
-        ];
-        if forbidden.contains(&normalized) {
+        let resolved = canonicalize_with_tail(path);
+        if resolved.parent().is_none() {
             return Err(LauncherErrorPayload::invalid_input(
-                "Root data launcher tidak boleh menunjuk langsung ke direktori sistem Unix.",
+                "Root data launcher tidak boleh menunjuk ke root filesystem.",
+            ));
+        }
+        let resolved_raw = resolved.to_string_lossy();
+        let normalized = resolved_raw.trim_end_matches('/');
+        let exact_forbidden = ["/", "/opt", "/var"];
+        let prefix_forbidden = [
+            "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin",
+            "/sys", "/usr",
+        ];
+        if exact_forbidden.contains(&normalized)
+            || prefix_forbidden
+                .iter()
+                .any(|p| normalized == *p || normalized.starts_with(&format!("{}/", p)))
+        {
+            return Err(LauncherErrorPayload::invalid_input(
+                "Root data launcher tidak boleh berada di direktori sistem Unix.",
             ));
         }
     }
@@ -880,6 +946,16 @@ mod tests {
         assert!(
             keep_file.exists(),
             "Junction target contents must NOT be deleted!"
+        );
+    }
+
+    #[test]
+    fn test_validate_relative_symlink_target_within_handles_parent_dirs() {
+        let root = Path::new("C:\\safe\\root");
+        let unnormalized = root.join("a").join("..").join("b").join("link");
+        assert!(validate_relative_symlink_target_within(root, &unnormalized, "../ok").is_ok());
+        assert!(
+            validate_relative_symlink_target_within(root, &unnormalized, "../../escape").is_err()
         );
     }
 }

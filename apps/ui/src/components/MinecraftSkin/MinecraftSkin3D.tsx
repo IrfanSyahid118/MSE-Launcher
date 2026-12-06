@@ -33,12 +33,15 @@ export function MinecraftSkin3D({
   isSlim,
   interactive = true,
   className,
+  scale,
   autoRotateSpeed,
   bare = false,
   zoom,
   viewBack,
 }: MinecraftSkin3DProps): ReactNode {
   const { t } = useI18n()
+  const resolvedZoom =
+    zoom ?? (scale !== undefined && scale > 0 ? 1 / scale : undefined)
   return (
     <ErrorBoundary fallback={<SkinFallback skinUrl={skinUrl} isSlim={isSlim} label={t('skin.preview2dLabel')} />}>
       <Suspense fallback={<div className={className} aria-hidden />}>
@@ -50,7 +53,7 @@ export function MinecraftSkin3D({
           className={className}
           autoRotateSpeed={autoRotateSpeed}
           bare={bare}
-          zoom={zoom}
+          zoom={resolvedZoom}
           viewBack={viewBack}
         />
       </Suspense>

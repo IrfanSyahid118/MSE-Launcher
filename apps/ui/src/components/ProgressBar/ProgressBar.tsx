@@ -14,8 +14,10 @@ export interface ProgressBarProps {
 export function ProgressBar({ percent, label, detail }: ProgressBarProps): ReactNode {
   const { t } = useI18n()
   const displayLabel = label ?? t('common.loading')
-  const indeterminate = percent == null
-  const clampedPercent = percent != null ? Math.max(0, Math.min(100, Math.round(percent))) : undefined
+  const indeterminate = percent == null || !Number.isFinite(percent)
+  const clampedPercent = !indeterminate
+    ? Math.max(0, Math.min(100, Math.round(percent)))
+    : undefined
 
   return (
     <div className={styles.container} data-testid="progress-bar">

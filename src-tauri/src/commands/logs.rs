@@ -38,47 +38,52 @@ pub fn logs_clear_launcher(state: tauri::State<AppState>) -> Result<(), Launcher
 }
 
 #[tauri::command]
-pub fn logs_create_diagnostic(
-    state: tauri::State<AppState>,
+pub async fn logs_create_diagnostic(
+    state: tauri::State<'_, AppState>,
     instance_id: Option<String>,
     game_lines: Option<Vec<LauncherLogLine>>,
     last_error: Option<String>,
 ) -> Result<DiagnosticReportResult, LauncherErrorPayload> {
-    let mut instance_meta: Option<DiagnosticInstanceMeta> = None;
-    let mut fallback_latest_log: Option<PathBuf> = None;
+    let instances = state.instances.clone();
+    let logs = state.logs.clone();
+    let instances_dir = state.paths.instances_dir.clone();
 
-    if let Some(ref raw_id) = instance_id {
-        if validate_instance_id(raw_id).is_ok() {
-            if let Ok(inst) = state.instances.get(raw_id) {
-                instance_meta = Some(DiagnosticInstanceMeta {
-                    id: inst.id.clone(),
-                    name: inst.name.clone(),
-                    minecraft_version: inst.minecraft_version.clone(),
-                    loader: format!("{:?}", inst.loader.loader_type).to_ascii_lowercase(),
-                });
-            }
-            let latest = state
-                .paths
-                .instances_dir
-                .join(raw_id)
-                .join("minecraft")
-                .join("logs")
-                .join("latest.log");
-            if launcher_security::ensure_descendants_no_symlink(&state.paths.instances_dir, &latest)
-                .is_ok()
-                && latest.exists()
-            {
-                fallback_latest_log = Some(latest);
+    tokio::task::spawn_blocking(move || {
+        let mut instance_meta: Option<DiagnosticInstanceMeta> = None;
+        let mut fallback_latest_log: Option<PathBuf> = None;
+
+        if let Some(ref raw_id) = instance_id {
+            if validate_instance_id(raw_id).is_ok() {
+                if let Ok(inst) = instances.get(raw_id) {
+                    instance_meta = Some(DiagnosticInstanceMeta {
+                        id: inst.id.clone(),
+                        name: inst.name.clone(),
+                        minecraft_version: inst.minecraft_version.clone(),
+                        loader: format!("{:?}", inst.loader.loader_type).to_ascii_lowercase(),
+                    });
+                }
+                let latest = instances_dir
+                    .join(raw_id)
+                    .join("minecraft")
+                    .join("logs")
+                    .join("latest.log");
+                if launcher_security::ensure_descendants_no_symlink(&instances_dir, &latest).is_ok()
+                    && latest.exists()
+                {
+                    fallback_latest_log = Some(latest);
+                }
             }
         }
-    }
 
-    state.logs.create_diagnostic_report(
-        instance_meta,
-        game_lines.unwrap_or_default(),
-        fallback_latest_log,
-        last_error,
-    )
+        logs.create_diagnostic_report(
+            instance_meta,
+            game_lines.unwrap_or_default(),
+            fallback_latest_log,
+            last_error,
+        )
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Task laporan diagnostik gagal: {e}")))?
 }
 
 #[tauri::command]

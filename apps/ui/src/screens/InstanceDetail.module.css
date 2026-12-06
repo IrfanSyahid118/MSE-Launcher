@@ -373,6 +373,59 @@
   color: var(--text-tertiary);
 }
 
+.emptyState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 20px;
+  text-align: center;
+  color: var(--text-tertiary);
+}
+
+.emptyIcon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--surface-inset);
+  border: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.emptyTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.emptyHint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+  max-width: 420px;
+}
+
+.emptyActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.rowHint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-tertiary);
+}
+
 
 .contentList {
   list-style: none;
@@ -616,7 +669,7 @@
   padding: 0 16px;
   border-radius: 999px;
   background: var(--surface-elevated);
-  border: 1px solid var(--divider-strong);
+  border: 1px solid var(--border-strong);
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 600;
@@ -626,7 +679,7 @@
 }
 
 .serverAddBtn:hover:not(:disabled) {
-  background: var(--surface-hover);
+  background: var(--hover-fill);
   border-color: var(--text-tertiary);
 }
 
@@ -677,7 +730,7 @@
 
 .serverFilterChip:hover {
   color: var(--text-primary);
-  border-color: var(--divider-strong);
+  border-color: var(--border-strong);
 }
 
 .serverFilterChipActive {
@@ -709,7 +762,7 @@
 
 .serverRefreshBtn:hover:not(:disabled) {
   color: var(--text-primary);
-  background: var(--surface-hover);
+  background: var(--hover-fill);
 }
 
 .serverRefreshBtn:disabled {
@@ -752,7 +805,7 @@
 }
 
 .serverCardRow:hover {
-  border-color: var(--divider-strong);
+  border-color: var(--border-strong);
 }
 
 .serverLeftSection {
@@ -851,7 +904,7 @@
 .signalBar {
   width: 3px;
   border-radius: 1px;
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--control-track);
   transition: background-color 150ms ease;
 }
 
@@ -973,7 +1026,7 @@
 }
 
 .serverMenuBtn:hover {
-  background: var(--surface-hover);
+  background: var(--hover-fill);
   color: var(--text-primary);
 }
 
@@ -986,8 +1039,8 @@
   min-width: 176px;
   padding: 6px;
   border-radius: var(--radius-lg);
-  background: var(--surface-floating, #1e2025);
-  border: 1px solid var(--divider-strong);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.52);
   z-index: 120;
   display: flex;
@@ -1011,7 +1064,7 @@
 }
 
 .serverDropdownItem[data-highlighted] {
-  background: var(--surface-hover);
+  background: var(--hover-fill);
   box-shadow: inset 0 0 0 1px rgba(192, 132, 252, 0.45);
 }
 
@@ -1106,7 +1159,7 @@
   height: 36px;
   padding: 0 14px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--divider-strong);
+  border: 1px solid var(--border-strong);
   background: var(--surface-inset);
   color: var(--text-secondary);
   font-size: 13px;
@@ -1117,7 +1170,7 @@
 
 .serverCancelModalBtn:hover {
   color: var(--text-primary);
-  background: var(--surface-hover);
+  background: var(--hover-fill);
 }
 
 .serverSaveModalBtn {

@@ -14,12 +14,16 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if (-not (Test-Path -LiteralPath $StubExe)) {
+if (-not (Test-Path -LiteralPath $StubExe -PathType Leaf)) {
     throw "Stub installer executable not found: $StubExe"
 }
-if (-not (Test-Path -LiteralPath $AppExe)) {
+if (-not (Test-Path -LiteralPath $AppExe -PathType Leaf)) {
     throw "Launcher executable not found: $AppExe"
 }
+
+$StubExe = (Resolve-Path -LiteralPath $StubExe).Path
+$AppExe = (Resolve-Path -LiteralPath $AppExe).Path
+$OutExe = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutExe)
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -55,8 +59,9 @@ try {
         New-Item -ItemType Directory -Path $outDir | Out-Null
     }
 
+    $tempOutExe = Join-Path $tempRoot 'installer.out.exe'
     $stubLen = [uint64](Get-Item -LiteralPath $StubExe).Length
-    $outStream = [System.IO.File]::Create($OutExe)
+    $outStream = [System.IO.File]::Create($tempOutExe)
     try {
         $stubStream = [System.IO.File]::OpenRead($StubExe)
         try {
@@ -83,6 +88,7 @@ try {
         $outStream.Dispose()
     }
 
+    Move-Item -LiteralPath $tempOutExe -Destination $OutExe -Force
     Write-Host "Packaged custom installer: $OutExe"
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {

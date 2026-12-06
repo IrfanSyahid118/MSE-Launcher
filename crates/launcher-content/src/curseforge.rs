@@ -219,11 +219,14 @@ pub fn to_content_version(f: &CfFile) -> ContentVersion {
     let mut loaders = Vec::new();
 
     for gv in &f.game_versions {
-        let is_version_num = gv.chars().all(|c| c.is_ascii_digit() || c == '.');
-        if is_version_num {
+        let lower = gv.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "fabric" | "forge" | "neoforge" | "quilt" | "datapack" | "liteloader" | "rift"
+        ) {
+            loaders.push(lower);
+        } else if is_minecraft_version_tag(&lower) {
             game_versions.push(gv.clone());
-        } else {
-            loaders.push(gv.to_lowercase());
         }
     }
 
@@ -247,6 +250,29 @@ pub fn to_content_version(f: &CfFile) -> ContentVersion {
     }
 }
 
+fn is_minecraft_version_tag(lower: &str) -> bool {
+    let mut chars = lower.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    if lower.contains('.') {
+        return lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .is_some_and(|head| !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()));
+    }
+    let bytes = lower.as_bytes();
+    bytes.len() >= 5
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b'w'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+}
+
 pub async fn search_curseforge(
     http: &HttpClient,
     api_key: &str,
@@ -266,8 +292,11 @@ pub(crate) async fn search_curseforge_with_base(
         .map_err(|e| LauncherErrorPayload::internal(format!("Invalid URL: {}", e)))?;
 
     let class_id = class_id_for_type(query.content_type).to_string();
-    let index = ((query.page.saturating_sub(1)) * query.page_size).to_string();
-    let page_size = query.page_size.to_string();
+    let clamped_page_size = query.page_size.clamp(1, 50);
+    let index = (query.page.saturating_sub(1))
+        .saturating_mul(clamped_page_size)
+        .to_string();
+    let page_size = clamped_page_size.to_string();
 
     url.query_pairs_mut()
         .append_pair("gameId", &GAME_ID.to_string())

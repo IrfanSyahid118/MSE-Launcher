@@ -202,11 +202,10 @@ impl DiscordRpcService {
                         &mut settings,
                         &mut client,
                     );
-                    if settings.enabled
-                        && settings.show_idle
-                        && matches!(target_state, ActivityState::Clear)
+                    if !settings.enabled
+                        || (!settings.show_idle && matches!(target_state, ActivityState::Idle))
                     {
-                        target_state = ActivityState::Idle;
+                        target_state = ActivityState::Clear;
                     }
                     state_changed = true;
                     activity_dirty = true;
@@ -233,11 +232,10 @@ impl DiscordRpcService {
                             &mut settings,
                             &mut client,
                         );
-                        if settings.enabled
-                            && settings.show_idle
-                            && matches!(target_state, ActivityState::Clear)
+                        if !settings.enabled
+                            || (!settings.show_idle && matches!(target_state, ActivityState::Idle))
                         {
-                            target_state = ActivityState::Idle;
+                            target_state = ActivityState::Clear;
                         }
                         state_changed = true;
                         activity_dirty = true;

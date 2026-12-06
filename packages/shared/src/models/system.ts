@@ -1,12 +1,11 @@
 export interface MemoryInfo {
   totalMb: number
   freeMb: number
+  usedMb: number
 }
 
 export interface AppInfo {
   appVersion: string
-  electronVersion: string
-  chromeVersion: string
   platform: string
   arch: string
 }

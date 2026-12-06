@@ -112,6 +112,14 @@ export function Screenshots(): ReactNode {
             <Spinner size={24} />
             <p className={styles.hint}>{t('common.loading')}</p>
           </div>
+        ) : screenshotsQuery.isError ? (
+          <div className={styles.empty} role="alert">
+            <h2 className={styles.title}>{t('error.unknown')}</h2>
+            <p className={styles.hint}>{errorMessage(screenshotsQuery.error, t('common.unknown'))}</p>
+            <GlassButton variant="outline" onClick={() => void screenshotsQuery.refetch()}>
+              {t('common.retry')}
+            </GlassButton>
+          </div>
         ) : screenshots.length === 0 ? (
           <div className={styles.empty}>
             <div className={styles.artwork} aria-hidden>

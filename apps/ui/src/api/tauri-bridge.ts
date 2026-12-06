@@ -36,6 +36,7 @@ interface TauriErrorPayload {
   code?: string
   message?: string
   retryable?: boolean
+  details?: Record<string, unknown>
 }
 
 export function initTauriBridge(): void {
@@ -77,6 +78,7 @@ export function initTauriBridge(): void {
               code: tErr?.code ?? 'INTERNAL',
               message: tErr?.message ?? String(err),
               retryable: tErr?.retryable ?? false,
+              details: tErr?.details,
             },
           }
         }
@@ -89,13 +91,17 @@ export function initTauriBridge(): void {
             if (!disposed) {
               callback(event.payload)
             }
-          }).then((unlisten) => {
-            if (disposed) {
-              unlisten()
-            } else {
-              unlistenFn = unlisten
-            }
           })
+            .then((unlisten) => {
+              if (disposed) {
+                unlisten()
+              } else {
+                unlistenFn = unlisten
+              }
+            })
+            .catch((err) => {
+              console.warn(`[tauri-bridge] Gagal listen channel ${channel}:`, err)
+            })
         }
         return () => {
           disposed = true

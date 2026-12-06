@@ -13,34 +13,46 @@ const ALLOWED_SUBFOLDERS: &[&str] = &[
 ];
 
 #[tauri::command]
-pub fn instances_list(
-    state: tauri::State<AppState>,
+pub async fn instances_list(
+    state: tauri::State<'_, AppState>,
 ) -> Result<Vec<Instance>, LauncherErrorPayload> {
-    state.instances.list()
+    let instances = state.instances.clone();
+    tokio::task::spawn_blocking(move || instances.list())
+        .await
+        .map_err(|e| LauncherErrorPayload::internal(format!("Gagal membaca instance: {}", e)))?
 }
 
 #[tauri::command]
-pub fn instances_create(
-    state: tauri::State<AppState>,
+pub async fn instances_create(
+    state: tauri::State<'_, AppState>,
     req: CreateInstanceRequest,
 ) -> Result<Instance, LauncherErrorPayload> {
-    state.instances.create(req)
+    let instances = state.instances.clone();
+    tokio::task::spawn_blocking(move || instances.create(req))
+        .await
+        .map_err(|e| LauncherErrorPayload::internal(format!("Gagal membuat instance: {}", e)))?
 }
 
 #[tauri::command]
-pub fn instances_update(
-    state: tauri::State<AppState>,
+pub async fn instances_update(
+    state: tauri::State<'_, AppState>,
     req: Instance,
 ) -> Result<(), LauncherErrorPayload> {
-    state.instances.update(req)
+    let instances = state.instances.clone();
+    tokio::task::spawn_blocking(move || instances.update(req))
+        .await
+        .map_err(|e| LauncherErrorPayload::internal(format!("Gagal memperbarui instance: {}", e)))?
 }
 
 #[tauri::command]
-pub fn instances_remove(
-    state: tauri::State<AppState>,
+pub async fn instances_remove(
+    state: tauri::State<'_, AppState>,
     id: String,
 ) -> Result<(), LauncherErrorPayload> {
-    state.instances.remove(&id)
+    let instances = state.instances.clone();
+    tokio::task::spawn_blocking(move || instances.remove(&id))
+        .await
+        .map_err(|e| LauncherErrorPayload::internal(format!("Gagal menghapus instance: {}", e)))?
 }
 
 #[tauri::command]
@@ -144,24 +156,32 @@ fn collect_instance_screenshots(
 }
 
 #[tauri::command]
-pub fn instances_list_screenshots(
-    state: tauri::State<AppState>,
+pub async fn instances_list_screenshots(
+    state: tauri::State<'_, AppState>,
     instance_id: Option<String>,
 ) -> Result<Vec<InstanceScreenshot>, LauncherErrorPayload> {
-    let target_instances: Vec<Instance> = if let Some(ref id) = instance_id {
+    if let Some(ref id) = instance_id {
         validate_instance_id(id)?;
-        vec![state.instances.get(id)?]
-    } else {
-        state.instances.list()?
-    };
-
-    let mut collected: Vec<(std::time::SystemTime, InstanceScreenshot)> = Vec::new();
-    for inst in &target_instances {
-        collect_instance_screenshots(&state.paths.instances_dir, inst, &mut collected);
     }
+    let instances = state.instances.clone();
+    let instances_dir = state.paths.instances_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let target_instances: Vec<Instance> = if let Some(ref id) = instance_id {
+            vec![instances.get(id)?]
+        } else {
+            instances.list()?
+        };
 
-    collected.sort_by_key(|a| std::cmp::Reverse(a.0));
-    Ok(collected.into_iter().map(|(_, item)| item).collect())
+        let mut collected: Vec<(std::time::SystemTime, InstanceScreenshot)> = Vec::new();
+        for inst in &target_instances {
+            collect_instance_screenshots(&instances_dir, inst, &mut collected);
+        }
+
+        collected.sort_by_key(|a| std::cmp::Reverse(a.0));
+        Ok(collected.into_iter().map(|(_, item)| item).collect())
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Gagal memuat screenshot: {}", e)))?
 }
 
 #[cfg(test)]

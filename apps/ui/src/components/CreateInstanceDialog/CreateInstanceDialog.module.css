@@ -133,9 +133,9 @@
 
 .select {
   height: 38px;
-  padding: 0 12px;
+  padding: 0 36px 0 12px;
   border-radius: var(--radius-control);
-  background: var(--surface-sunken);
+  background-color: var(--surface-sunken);
   border: 1px solid var(--divider);
   color: var(--text-primary);
   font-size: 13px;
@@ -149,6 +149,13 @@
   gap: 16px;
   flex: 1;
   min-height: 0;
+}
+
+@media (max-width: 720px) {
+  .wizardBody {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-y: auto;
+  }
 }
 
 .panel {

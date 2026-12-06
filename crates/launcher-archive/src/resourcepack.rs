@@ -137,9 +137,10 @@ pub fn build_skin_resourcepack(
     skin_png_bytes: &[u8],
     out_zip_path: &Path,
 ) -> Result<(), LauncherErrorPayload> {
-    let parent = out_zip_path.parent().ok_or_else(|| {
-        LauncherErrorPayload::invalid_input("Path output resource pack tidak memiliki induk.")
-    })?;
+    let parent = out_zip_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     launcher_security::ensure_secure_dir(parent, false)?;
 
     if let Ok(meta) = std::fs::symlink_metadata(out_zip_path) {
@@ -231,10 +232,24 @@ pub fn activate_resourcepack_in_options(
     options_path: &Path,
     pack_file_name: &str,
 ) -> std::io::Result<()> {
-    let pack_entry = format!("\"file/{}\"", pack_file_name);
+    let escaped_name = pack_file_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let pack_entry = format!("\"file/{}\"", escaped_name);
+    if let Ok(meta) = std::fs::symlink_metadata(options_path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Target options.txt tidak boleh berupa symlink.",
+            ));
+        }
+    }
     let contents = if options_path.exists() {
         let bytes = std::fs::read(options_path)?;
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8(bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("options.txt bukan UTF-8 valid: {}", e),
+            )
+        })?
     } else {
         String::new()
     };
@@ -273,7 +288,14 @@ pub fn activate_resourcepack_in_options(
     }
 
     let payload = lines.join("\n") + "\n";
-    let parent = options_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = options_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Some(grand) = parent.parent() {
+        let _ = grand;
+    }
+    std::fs::create_dir_all(parent)?;
     let tmp_path = parent.join(format!(".options.tmp-{}", uuid::Uuid::new_v4().simple()));
     {
         let mut f = std::fs::OpenOptions::new()

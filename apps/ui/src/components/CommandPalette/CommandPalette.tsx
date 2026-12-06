@@ -41,21 +41,30 @@ export function CommandPalette(): ReactNode {
   ], [t])
   const filtered = commands.filter((item) => item.label.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
 
+  const [activeIndex, setActiveIndex] = useState(0)
+
+  const handleOpenChange = (next: boolean): void => {
+    setOpen(next)
+    if (!next) {
+      setQuery('')
+      setActiveIndex(0)
+    }
+  }
+
   const select = (item: PaletteCommand): void => {
     navigate(item.path)
-    setOpen(false)
-    setQuery('')
+    handleOpenChange(false)
   }
 
   return (
-    <Dialog.Root open={open} onOpenChange={setOpen}>
+    <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <AnimatePresence>
         {open ? (
           <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild>
+            <Dialog.Overlay forceMount asChild>
               <motion.div className={styles.overlay} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} />
             </Dialog.Overlay>
-            <Dialog.Content asChild aria-describedby={undefined}>
+            <Dialog.Content forceMount asChild aria-describedby={undefined}>
               <motion.section
                 className={styles.content}
                 initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -12, scale: 0.98 }}
@@ -69,22 +78,42 @@ export function CommandPalette(): ReactNode {
                   <input
                     autoFocus
                     value={query}
-                    onChange={(event) => setQuery(event.target.value)}
+                    onChange={(event) => {
+                      setQuery(event.target.value)
+                      setActiveIndex(0)
+                    }}
+                    onKeyDown={(event) => {
+                      if (filtered.length === 0) return
+                      if (event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        setActiveIndex((idx) => (idx + 1) % filtered.length)
+                      } else if (event.key === 'ArrowUp') {
+                        event.preventDefault()
+                        setActiveIndex((idx) => (idx - 1 + filtered.length) % filtered.length)
+                      } else if (event.key === 'Enter') {
+                        const target = filtered[activeIndex] ?? filtered[0]
+                        if (target) {
+                          event.preventDefault()
+                          select(target)
+                        }
+                      }
+                    }}
                     placeholder={t('command.searchPlaceholder')}
                     aria-label={t('command.searchAria')}
                   />
                   <kbd>Esc</kbd>
                 </div>
                 <div className={styles.list} role="listbox" aria-label={t('command.title')}>
-                  {filtered.length ? filtered.map((item) => {
+                  {filtered.length ? filtered.map((item, idx) => {
                     const Icon = item.icon
-                    return <button key={item.id} type="button" role="option" className={styles.item} onClick={() => select(item)}>
+                    const isSelected = idx === activeIndex
+                    return <button key={item.id} type="button" role="option" aria-selected={isSelected} className={styles.item} onClick={() => select(item)}>
                       <Icon size={17} aria-hidden />
                       <span>{item.label}</span>
                     </button>
                   }) : <p className={styles.empty}>{t('command.empty')}</p>}
                 </div>
-                <footer><Command size={13} aria-hidden /> <span>{t('command.shortcutHint')}</span></footer>
+                <footer className={styles.footer}><Command size={13} aria-hidden /> <span>{t('command.shortcutHint')}</span></footer>
               </motion.section>
             </Dialog.Content>
           </Dialog.Portal>

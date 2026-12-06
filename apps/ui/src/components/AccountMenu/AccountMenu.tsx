@@ -113,7 +113,7 @@ export function AccountMenu({ trigger, align = 'end' }: AccountMenuProps): React
             </DropdownMenu.Item>
             <DropdownMenu.Item
               className={styles.item}
-              onSelect={() => navigate('/settings')}
+              onSelect={() => navigate('/accounts')}
             >
               <Settings2 size={15} aria-hidden />
               <span className={styles.itemText}>{t('settings.accounts')}</span>

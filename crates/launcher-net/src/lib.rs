@@ -46,28 +46,35 @@ impl Default for RetryConfig {
     }
 }
 
-struct SafeDnsResolver;
+struct SafeDnsResolver {
+    #[allow(dead_code)]
+    allow_loopback_http: bool,
+}
 
 impl Resolve for SafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let allow_loopback = self.allow_loopback_http;
         Box::pin(async move {
             #[cfg(not(test))]
-            if HttpClient::is_private_or_loopback_host(&host) {
+            if !allow_loopback && HttpClient::is_private_or_loopback_host(&host) {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("Host privat/internal ditolak oleh kebijakan SSRF: {host}"),
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
+            #[cfg(test)]
+            let _ = allow_loopback;
 
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
 
             #[cfg(not(test))]
-            if addrs
-                .iter()
-                .any(|addr| HttpClient::is_disallowed_ip(addr.ip()))
+            if !allow_loopback
+                && addrs
+                    .iter()
+                    .any(|addr| HttpClient::is_disallowed_ip(addr.ip()))
             {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -90,19 +97,26 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    fn is_safe_redirect_target_inner(url: &reqwest::Url) -> bool {
+    fn is_safe_redirect_target_inner(url: &reqwest::Url, allow_loopback: bool) -> bool {
         match url.scheme() {
             "https" => {
                 #[cfg(not(test))]
-                if let Some(host) = url.host_str() {
-                    if Self::is_private_or_loopback_host(host) {
-                        return false;
+                if !allow_loopback {
+                    if let Some(host) = url.host_str() {
+                        if Self::is_private_or_loopback_host(host) {
+                            return false;
+                        }
                     }
                 }
+                #[cfg(test)]
+                let _ = allow_loopback;
                 true
             }
-            #[cfg(test)]
-            "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+            #[cfg(any(test, feature = "test-http"))]
+            "http" => {
+                (cfg!(test) || allow_loopback)
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            }
             _ => false,
         }
     }
@@ -112,19 +126,25 @@ impl HttpClient {
     }
 
     pub fn with_config(retry_config: RetryConfig) -> Self {
+        Self::with_config_and_loopback(retry_config, false)
+    }
+
+    fn with_config_and_loopback(retry_config: RetryConfig, allow_loopback_http: bool) -> Self {
         let client = Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30))
-            .dns_resolver(Arc::new(SafeDnsResolver))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            .dns_resolver(Arc::new(SafeDnsResolver {
+                allow_loopback_http,
+            }))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().iter().any(|u| u.scheme() == "https")
                     && attempt.url().scheme() == "http"
                 {
                     attempt.error("Downgrade redirect dari HTTPS ke HTTP dilarang (SEC-06)")
-                } else if !Self::is_safe_redirect_target_inner(attempt.url()) {
+                } else if !Self::is_safe_redirect_target_inner(attempt.url(), allow_loopback_http) {
                     attempt.error("Redirect ke host internal atau skema tidak diizinkan (SEC-06)")
                 } else if attempt.previous().len() >= 10 {
                     attempt.error("Terlalu banyak redirect HTTP")
@@ -139,15 +159,13 @@ impl HttpClient {
         Self {
             client,
             retry_config,
-            allow_loopback_http: false,
+            allow_loopback_http,
         }
     }
 
     #[cfg(any(test, feature = "test-http"))]
     pub fn new_loopback_test() -> Self {
-        let mut client = Self::new();
-        client.allow_loopback_http = true;
-        client
+        Self::with_config_and_loopback(RetryConfig::default(), true)
     }
 
     #[cfg(test)]
@@ -192,8 +210,15 @@ impl HttpClient {
         // Walk Error::source() so nested rustls/webpki handshake and cert failures are not hidden by reqwest's Display.
         let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(e);
         while let Some(err) = cursor {
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                    return false;
+                }
+            }
             let text = format!("{err} {err:?}").to_ascii_lowercase();
             if text.contains("certificate")
+                || text.contains("kebijakan ssrf")
+                || text.contains("ip privat/loopback")
                 || text.contains("unknownissuer")
                 || text.contains("badcert")
                 || text.contains("cert_")
@@ -235,6 +260,7 @@ impl HttpClient {
     }
 
     fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
+        let octets = v4.octets();
         v4.is_loopback()
             || v4.is_private()
             || v4.is_link_local()
@@ -242,7 +268,10 @@ impl HttpClient {
             || v4.is_broadcast()
             || v4.is_multicast()
             || v4.is_documentation()
-            || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+            || octets[0] == 0
+            || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+            || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+            || (octets[0] & 0xf0) == 240
     }
 
     fn is_disallowed_ip(ip: IpAddr) -> bool {
@@ -259,6 +288,13 @@ impl HttpClient {
                     return Self::is_disallowed_ipv4(compat);
                 }
                 let seg = v6.segments();
+                // 6to4 prefix 2002::/16 embeds IPv4 in segments 1..=2.
+                if seg[0] == 0x2002 {
+                    let embedded = Ipv4Addr::from(((seg[1] as u32) << 16) | (seg[2] as u32));
+                    if Self::is_disallowed_ipv4(embedded) {
+                        return true;
+                    }
+                }
                 // NAT64 well-known prefix 64:ff9b::/96 embeds IPv4 in the final 32 bits.
                 if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
                     let embedded = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
@@ -285,7 +321,8 @@ impl HttpClient {
         {
             return true;
         }
-        if let Ok(ip) = bare.parse::<IpAddr>() {
+        let ip_candidate = bare.split('%').next().unwrap_or(&bare);
+        if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
             return Self::is_disallowed_ip(ip);
         }
         false

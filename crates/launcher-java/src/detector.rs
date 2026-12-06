@@ -106,6 +106,8 @@ pub fn run_java_version(executable: &Path) -> Result<String, LauncherErrorPayloa
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err(LauncherErrorPayload::internal(
                         "Pemeriksaan versi Java melewati batas waktu (10 detik).",
                     ));
@@ -114,6 +116,9 @@ pub fn run_java_version(executable: &Path) -> Result<String, LauncherErrorPayloa
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(LauncherErrorPayload::internal(format!(
                     "Gagal memantau proses pemeriksaan Java: {}",
                     e
@@ -221,6 +226,10 @@ pub fn find_candidate_executables(paths: &DataPaths) -> Vec<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(&managed_base) {
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let marker_file = entry.path().join(".mse-java-complete.json");
+                if !marker_file.is_file() {
+                    continue;
+                }
                 let bundle_exe = entry
                     .path()
                     .join("jre.bundle")
@@ -261,7 +270,11 @@ pub fn find_candidate_executables(paths: &DataPaths) -> Vec<PathBuf> {
                 continue;
             }
             let p = PathBuf::from(trimmed);
-            let exe = if p.to_string_lossy().to_lowercase().ends_with(bin_name) {
+            let exe = if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(bin_name))
+            {
                 p
             } else {
                 p.join(bin_name)

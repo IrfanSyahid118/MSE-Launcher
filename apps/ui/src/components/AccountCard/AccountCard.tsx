@@ -49,7 +49,7 @@ export function AccountCard({ account, instance, version, settings, memory }: Ac
           ? t('account.type.offline')
           : t('account.type.microsoft')
         : t('account.none')}
-      <ChevronDown size={13} aria-hidden />
+      {account ? <ChevronDown size={13} aria-hidden /> : null}
     </span>
   )
 
@@ -61,7 +61,8 @@ export function AccountCard({ account, instance, version, settings, memory }: Ac
             skinUrl={activeSkin.skinUrl}
             capeUrl={activeSkin.capeUrl}
             isSlim={activeSkin.isSlim}
-            scale={0.5}
+            bare
+            zoom={1.1}
           />
           <span className={styles.skin3dBadge}>3D</span>
         </div>

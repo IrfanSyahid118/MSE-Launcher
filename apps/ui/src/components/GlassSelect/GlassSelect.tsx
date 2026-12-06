@@ -77,7 +77,7 @@ export function GlassSelect({
         id={id}
         className={`${styles.trigger} ${className || ''}`}
         data-testid={testId}
-        aria-label={selectedOption?.label || placeholder}
+        {...(!id ? { 'aria-label': selectedOption?.label || placeholder } : {})}
       >
         <div className={styles.triggerValue}>
           {selectedOption ? (
@@ -109,7 +109,11 @@ export function GlassSelect({
           {searchable ? (
             <div
               className={styles.searchBox}
-              onKeyDown={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                if (e.key !== 'Escape') {
+                  e.stopPropagation()
+                }
+              }}
             >
               <Search size={13} className={styles.searchIcon} aria-hidden />
               <input
@@ -125,6 +129,7 @@ export function GlassSelect({
                   type="button"
                   className={styles.searchClear}
                   onClick={() => setSearch('')}
+                  aria-label={t('common.close')}
                 >
                   <X size={12} aria-hidden />
                 </button>
@@ -147,7 +152,7 @@ export function GlassSelect({
                 >
                   <div className={styles.itemMain}>
                     {opt.icon ? <span>{opt.icon}</span> : null}
-                    <Select.ItemText>{opt.label}</Select.ItemText>
+                    <Select.ItemText className={styles.itemText}>{opt.label}</Select.ItemText>
                     {opt.badge ? (
                       <span className={`${styles.badge} ${getBadgeClass(opt.badge)}`}>
                         {opt.badge}

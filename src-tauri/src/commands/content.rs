@@ -47,6 +47,8 @@ pub struct ContentRemoveRequest {
     pub instance_id: String,
     pub provider: ContentProviderId,
     pub project_id: String,
+    #[serde(default)]
+    pub world_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,9 +119,10 @@ pub async fn content_install(
     let task_id = uuid::Uuid::new_v4().to_string();
     let task_id_clone = task_id.clone();
     let cancel_flag = crate::commands::launch::register_task(&task_id);
+    let task_guard = crate::commands::launch::ActiveTaskGuard::new(task_id.clone());
 
     tokio::spawn(async move {
-        let _guard = crate::commands::launch::ActiveTaskGuard::new(task_id_clone.clone());
+        let _guard = task_guard;
         match content
             .install_with_cancel(
                 &req.instance_id,
@@ -153,9 +156,12 @@ pub fn content_remove(
     state: State<'_, AppState>,
     req: ContentRemoveRequest,
 ) -> Result<Instance, LauncherErrorPayload> {
-    state
-        .content
-        .remove(&req.instance_id, req.provider, &req.project_id)
+    state.content.remove_with_world(
+        &req.instance_id,
+        req.provider,
+        &req.project_id,
+        req.world_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -196,6 +202,7 @@ pub async fn content_install_modpack(
     let app_clone = app.clone();
     let task_id_prog = task_id.clone();
     let cancel_flag = crate::commands::launch::register_task(&task_id);
+    let task_guard = crate::commands::launch::ActiveTaskGuard::new(task_id.clone());
 
     let on_progress = move |stage: &str, completed: u32, total: u32| {
         let _ = app_clone.emit(
@@ -214,7 +221,7 @@ pub async fn content_install_modpack(
     };
 
     tokio::spawn(async move {
-        let _guard = crate::commands::launch::ActiveTaskGuard::new(task_id_clone.clone());
+        let _guard = task_guard;
         let options = launcher_content::modpack::ModpackInstallOptions {
             project_id: req.project_id.clone(),
             icon_url: req.icon_url.clone(),

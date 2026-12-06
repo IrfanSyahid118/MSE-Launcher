@@ -82,7 +82,13 @@ impl AccountsStore {
             Ok(Some(a)) => (a, None),
             Ok(None) => {
                 let default_file = AccountsFile::default();
-                let _ = write_json_atomic(&paths.accounts_file, &default_file);
+                if let Err(e) = write_json_atomic(&paths.accounts_file, &default_file) {
+                    tracing::warn!(
+                        "Gagal menulis accounts.json default ke {:?}: {}",
+                        paths.accounts_file,
+                        e.message
+                    );
+                }
                 (default_file, None)
             }
             Err(e) => {
@@ -103,7 +109,7 @@ impl AccountsStore {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            if self.paths.accounts_file.exists() {
+            if std::fs::symlink_metadata(&self.paths.accounts_file).is_ok() {
                 return Err(LauncherErrorPayload::file_system(format!(
                     "Menolak menimpa accounts.json yang gagal dimuat: {}",
                     reason
@@ -202,7 +208,8 @@ impl AccountsStore {
         Ok(new_account)
     }
 
-    pub fn save_account(&self, account: Account) -> Result<(), LauncherErrorPayload> {
+    pub fn save_account(&self, mut account: Account) -> Result<(), LauncherErrorPayload> {
+        account.tokens = None;
         let mut cache_guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         let mut next = cache_guard.clone();
         if let Some(existing) = next.accounts.iter_mut().find(|a| a.id == account.id) {

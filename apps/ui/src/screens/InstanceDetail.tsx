@@ -55,6 +55,7 @@ import {
   useEditInstanceServer,
   useInstanceServers,
   useInstances,
+  useLoaderGames,
   useLoaderVersions,
   useMemoryInfo,
   useRemoveContent,
@@ -202,14 +203,29 @@ function VirtualizedContentList({
     return scrollContainerRef.current
   }, [scrollContainerRef])
 
-  useEffect(() => {
+  const measureOffset = useCallback((): void => {
     const scrollEl = getScrollElement()
     if (containerRef.current && scrollEl) {
       const cRect = containerRef.current.getBoundingClientRect()
       const sRect = scrollEl.getBoundingClientRect()
       setOffsetTop(cRect.top - sRect.top + scrollEl.scrollTop)
     }
-  }, [getScrollElement, items.length])
+  }, [getScrollElement])
+
+  useEffect(() => {
+    measureOffset()
+    window.addEventListener('resize', measureOffset)
+    const el = containerRef.current
+    const observer =
+      el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measureOffset) : null
+    if (observer && el) {
+      observer.observe(el)
+    }
+    return () => {
+      window.removeEventListener('resize', measureOffset)
+      observer?.disconnect()
+    }
+  }, [measureOffset, items.length])
 
   const virtualizer = useVirtualizer({
     count: items.length,
@@ -383,6 +399,28 @@ export function InstanceDetail(): ReactNode {
   >({})
   const [isRefreshingServers, setIsRefreshingServers] = useState(false)
   const autoPingedIpsRef = useRef<Set<string>>(new Set())
+  const activeInstanceIdRef = useRef<string | undefined>(id)
+  activeInstanceIdRef.current = id
+  const copyTimerRef = useRef<number | null>(null)
+
+  const lastSyncedInstanceIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    setActiveTab('overview')
+    setViewMode('manager')
+    setSearchFilter('')
+    setServerStatuses({})
+    autoPingedIpsRef.current.clear()
+    lastSyncedInstanceIdRef.current = null
+  }, [id])
 
   useEffect(() => {
     setViewMode('manager')
@@ -441,6 +479,7 @@ export function InstanceDetail(): ReactNode {
 
   const savedWorlds = useMemo(() => worldsQuery.data ?? [], [worldsQuery.data])
 
+  const loaderGamesQuery = useLoaderGames(activeTab === 'settings')
   const loaderVersionsQuery = useLoaderVersions(
     editLoaderType,
     editVersion,
@@ -448,34 +487,23 @@ export function InstanceDetail(): ReactNode {
   )
 
   useEffect(() => {
-    if (instance) {
-      setEditName(instance.name)
-      setEditVersion(instance.minecraftVersion)
-      setEditLoaderType(instance.loader.type)
-      setEditLoaderVersion(instance.loader.version)
-      setEditIconUrl(instance.iconUrl ?? null)
-      setEditMemoryOverride(instance.memory.overrideGlobal)
-      setEditMinMb(instance.memory.minMb ?? settingsQuery.data?.memory.defaultMinMb ?? 1024)
-      setEditMaxMb(instance.memory.maxMb ?? settingsQuery.data?.memory.defaultMaxMb ?? 4096)
-      setEditJavaMode(instance.java.mode)
-      setEditJavaPath(instance.java.path ?? '')
-      setEditJvmPreset(instance.jvmArgs.preset)
-      setEditJvmExtra(instance.jvmArgs.extra.join(' '))
-    }
+    if (!instance) return
+    if (lastSyncedInstanceIdRef.current === instance.id) return
+    lastSyncedInstanceIdRef.current = instance.id
+    setEditName(instance.name)
+    setEditVersion(instance.minecraftVersion)
+    setEditLoaderType(instance.loader.type)
+    setEditLoaderVersion(instance.loader.version)
+    setEditIconUrl(instance.iconUrl ?? null)
+    setEditMemoryOverride(instance.memory.overrideGlobal)
+    setEditMinMb(instance.memory.minMb ?? settingsQuery.data?.memory.defaultMinMb ?? 1024)
+    setEditMaxMb(instance.memory.maxMb ?? settingsQuery.data?.memory.defaultMaxMb ?? 4096)
+    setEditJavaMode(instance.java.mode)
+    setEditJavaPath(instance.java.path ?? '')
+    setEditJvmPreset(instance.jvmArgs.preset)
+    setEditJvmExtra(instance.jvmArgs.extra.join(' '))
   }, [
-    instance?.id,
-    instance?.name,
-    instance?.minecraftVersion,
-    instance?.loader.type,
-    instance?.loader.version,
-    instance?.iconUrl,
-    instance?.memory.overrideGlobal,
-    instance?.memory.minMb,
-    instance?.memory.maxMb,
-    instance?.java.mode,
-    instance?.java.path,
-    instance?.jvmArgs.preset,
-    instance?.jvmArgs.extra,
+    instance,
     settingsQuery.data?.memory.defaultMinMb,
     settingsQuery.data?.memory.defaultMaxMb,
   ])
@@ -523,12 +551,13 @@ export function InstanceDetail(): ReactNode {
     }
     if (
       editLoaderVersion &&
+      editVersion === instance?.minecraftVersion &&
       !opts.some((opt) => opt.value === editLoaderVersion)
     ) {
       opts.push({ value: editLoaderVersion, label: editLoaderVersion })
     }
     return opts
-  }, [editLoaderVersion, loaderVersionsQuery.data, t])
+  }, [editLoaderVersion, editVersion, instance?.minecraftVersion, loaderVersionsQuery.data, t])
 
   const javaModeOptions: GlassSelectOption[] = useMemo(
     () => [
@@ -561,12 +590,18 @@ export function InstanceDetail(): ReactNode {
 
   const pingSingleServer = useCallback(
     async (ip: string): Promise<void> => {
-      if (!id) return
+      const targetId = id
+      if (!targetId) return
       setServerStatuses((prev) => ({ ...prev, [ip]: 'loading' }))
       try {
-        const status = await invoke('servers:ping', { instanceId: id, ip })
+        const status = await invoke('servers:ping', { instanceId: targetId, ip })
+        if (activeInstanceIdRef.current !== targetId) return
         setServerStatuses((prev) => ({ ...prev, [ip]: status }))
+        if (status.favicon) {
+          void queryClient.invalidateQueries({ queryKey: ['servers', targetId] })
+        }
       } catch {
+        if (activeInstanceIdRef.current !== targetId) return
         setServerStatuses((prev) => ({
           ...prev,
           [ip]: {
@@ -583,7 +618,7 @@ export function InstanceDetail(): ReactNode {
         }))
       }
     },
-    [id],
+    [id, queryClient],
   )
 
   const pingAllServers = useCallback(async (): Promise<void> => {
@@ -669,6 +704,17 @@ export function InstanceDetail(): ReactNode {
       pushToast(t('createInstance.versionRequired'), 'error')
       return
     }
+    if (editLoaderType !== 'vanilla') {
+      const supportedGames =
+        loaderGamesQuery.data?.[editLoaderType as 'fabric' | 'quilt' | 'forge' | 'neoforge']
+      const unsupportedByGame =
+        (supportedGames && !supportedGames.includes(editVersion)) ||
+        (loaderVersionsQuery.isSuccess && (loaderVersionsQuery.data ?? []).length === 0)
+      if (unsupportedByGame) {
+        pushToast(t('instance.loaderUnsupportedSelected', { version: editVersion }), 'error')
+        return
+      }
+    }
     try {
       const normalizedMin = Math.min(editMinMb, editMaxMb)
       const parsedExtraArgs = editJvmExtra
@@ -676,6 +722,10 @@ export function InstanceDetail(): ReactNode {
         .map((s) => s.trim())
         .filter((s) => s.length > 0)
       const trimmedJavaPath = editJavaPath.trim()
+      if (editJavaMode === 'custom' && trimmedJavaPath.length === 0) {
+        pushToast(t('settings.javaCustomPathHint'), 'error')
+        return
+      }
       await updateInstance.mutateAsync({
         ...instance,
         name: editName.trim(),
@@ -692,13 +742,14 @@ export function InstanceDetail(): ReactNode {
         },
         java: {
           mode: editJavaMode,
-          path: editJavaMode === 'custom' && trimmedJavaPath.length > 0 ? trimmedJavaPath : null,
+          path: editJavaMode === 'custom' ? trimmedJavaPath : null,
         },
         jvmArgs: {
           preset: editJvmPreset,
           extra: parsedExtraArgs,
         },
       })
+      lastSyncedInstanceIdRef.current = null
       pushToast(t('instance.saved'), 'info')
     } catch (err) {
       pushToast(errorMessage(err, t('error.unknown')), 'error')
@@ -792,9 +843,10 @@ export function InstanceDetail(): ReactNode {
   const handleRemoveContentEntry = (
     provider: 'modrinth' | 'curseforge',
     projectId: string,
+    worldId?: string,
   ): void => {
     removeContent.mutate(
-      { instanceId: instance.id, provider, projectId },
+      { instanceId: instance.id, provider, projectId, ...(worldId ? { worldId } : {}) },
       {
         onSuccess: () => pushToast(t('instance.contentRemoved')),
         onError: (err) =>
@@ -899,6 +951,7 @@ export function InstanceDetail(): ReactNode {
           hideFromHome: serverHideFromHomeInput,
         })
         pushToast(t('instance.serverAddedToast', { name: trimmedName }), 'info')
+        autoPingedIpsRef.current.add(trimmedIp)
         void pingSingleServer(trimmedIp)
       } else {
         await editServer.mutateAsync({
@@ -910,6 +963,7 @@ export function InstanceDetail(): ReactNode {
           hideFromHome: serverHideFromHomeInput,
         })
         pushToast(t('instance.serverEditedToast', { name: trimmedName }), 'info')
+        autoPingedIpsRef.current.add(trimmedIp)
         void pingSingleServer(trimmedIp)
       }
       setServerDialogOpen(false)
@@ -934,10 +988,14 @@ export function InstanceDetail(): ReactNode {
 
   const handleCopyServerIp = async (ip: string) => {
     try {
-      await navigator.clipboard.writeText(ip)
+      await navigator.clipboard?.writeText(ip)
       setCopiedIp(ip)
       pushToast(t('instance.serverIpCopied'), 'info')
-      setTimeout(() => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
         setCopiedIp((prev) => (prev === ip ? null : prev))
       }, 2000)
     } catch {
@@ -965,7 +1023,7 @@ export function InstanceDetail(): ReactNode {
               <span>{instance.minecraftVersion}</span>
               <span className={styles.badge}>{instance.loader.type}</span>
               <span>
-                {instance.lastPlayedAt
+                {instance.lastPlayedAt && !Number.isNaN(Date.parse(instance.lastPlayedAt))
                   ? t('instances.lastPlayed', {
                       date: new Intl.DateTimeFormat(language, { dateStyle: 'medium' }).format(
                         new Date(instance.lastPlayedAt),
@@ -1328,6 +1386,10 @@ export function InstanceDetail(): ReactNode {
                   </GlassButton>
                 </div>
               </div>
+            ) : filteredMods.length === 0 ? (
+              <div className={styles.emptyState}>
+                <p className={styles.emptyHint}>{t('common.noResults')}</p>
+              </div>
             ) : filteredMods.length > 25 ? (
               <VirtualizedContentList
                 items={filteredMods}
@@ -1408,7 +1470,13 @@ export function InstanceDetail(): ReactNode {
                           size="sm"
                           icon={<Trash2 size={13} aria-hidden />}
                           disabled={removeContent.isPending || isGameRunning}
-                          onClick={() => handleRemoveContentEntry(entry.provider, entry.projectId)}
+                          onClick={() =>
+                          handleRemoveContentEntry(
+                            entry.provider,
+                            entry.projectId,
+                            entry.worldFolder ?? undefined,
+                          )
+                        }
                           aria-label={t('instance.contentRemove')}
                           title={t('instance.contentRemove')}
                         >
@@ -1510,6 +1578,10 @@ export function InstanceDetail(): ReactNode {
                     {t('instance.openWorldsFolder')}
                   </GlassButton>
                 </div>
+              </div>
+            ) : filteredWorlds.length === 0 ? (
+              <div className={styles.emptyState}>
+                <p className={styles.emptyHint}>{t('common.noResults')}</p>
               </div>
             ) : (
               <ul className={styles.contentList}>
@@ -1645,12 +1717,12 @@ export function InstanceDetail(): ReactNode {
             ) : filteredServers.length === 0 ? (
               <GlassCard tone="strong" className={styles.card}>
                 <div className={styles.emptyState}>
-                  <p className={styles.emptyHint}>{t('instance.serversEmpty')}</p>
+                  <p className={styles.emptyHint}>{t('common.noResults')}</p>
                 </div>
               </GlassCard>
             ) : (
               <ul className={styles.serverCardList}>
-                {filteredServers.map((server) => {
+                {filteredServers.map((server, idx) => {
                   const statusEntry = serverStatuses[server.ip]
                   const isPinging = statusEntry === 'loading' || statusEntry === undefined
                   const pingData =
@@ -1674,7 +1746,7 @@ export function InstanceDetail(): ReactNode {
                       : server.name
 
                   return (
-                    <li key={server.ip} className={styles.serverCardRow}>
+                    <li key={`${server.ip}-${idx}`} className={styles.serverCardRow}>
                       <div className={styles.serverLeftSection}>
                         <div className={styles.serverIconBox}>
                           {resolvedIcon ? (
@@ -1961,6 +2033,10 @@ export function InstanceDetail(): ReactNode {
                   </GlassButton>
                 </div>
               </div>
+            ) : filteredResourcePacks.length === 0 ? (
+              <div className={styles.emptyState}>
+                <p className={styles.emptyHint}>{t('common.noResults')}</p>
+              </div>
             ) : (
               <ul className={styles.contentList}>
                 {filteredResourcePacks.map((entry) => {
@@ -2001,7 +2077,13 @@ export function InstanceDetail(): ReactNode {
                         size="sm"
                         icon={<Trash2 size={13} aria-hidden />}
                         disabled={removeContent.isPending || isGameRunning}
-                        onClick={() => handleRemoveContentEntry(entry.provider, entry.projectId)}
+                        onClick={() =>
+                          handleRemoveContentEntry(
+                            entry.provider,
+                            entry.projectId,
+                            entry.worldFolder ?? undefined,
+                          )
+                        }
                         aria-label={t('instance.contentRemove')}
                         title={t('instance.contentRemove')}
                       >
@@ -2123,6 +2205,10 @@ export function InstanceDetail(): ReactNode {
                   </GlassButton>
                 </div>
               </div>
+            ) : filteredShaders.length === 0 ? (
+              <div className={styles.emptyState}>
+                <p className={styles.emptyHint}>{t('common.noResults')}</p>
+              </div>
             ) : (
               <ul className={styles.contentList}>
                 {filteredShaders.map((entry) => {
@@ -2163,7 +2249,13 @@ export function InstanceDetail(): ReactNode {
                         size="sm"
                         icon={<Trash2 size={13} aria-hidden />}
                         disabled={removeContent.isPending || isGameRunning}
-                        onClick={() => handleRemoveContentEntry(entry.provider, entry.projectId)}
+                        onClick={() =>
+                          handleRemoveContentEntry(
+                            entry.provider,
+                            entry.projectId,
+                            entry.worldFolder ?? undefined,
+                          )
+                        }
                         aria-label={t('instance.contentRemove')}
                         title={t('instance.contentRemove')}
                       >
@@ -2269,6 +2361,10 @@ export function InstanceDetail(): ReactNode {
                   </GlassButton>
                 </div>
               </div>
+            ) : filteredDatapacks.length === 0 ? (
+              <div className={styles.emptyState}>
+                <p className={styles.emptyHint}>{t('common.noResults')}</p>
+              </div>
             ) : (
               <ul className={styles.contentList}>
                 {filteredDatapacks.map((entry) => {
@@ -2314,7 +2410,13 @@ export function InstanceDetail(): ReactNode {
                         size="sm"
                         icon={<Trash2 size={13} aria-hidden />}
                         disabled={removeContent.isPending || isGameRunning}
-                        onClick={() => handleRemoveContentEntry(entry.provider, entry.projectId)}
+                        onClick={() =>
+                          handleRemoveContentEntry(
+                            entry.provider,
+                            entry.projectId,
+                            entry.worldFolder ?? undefined,
+                          )
+                        }
                         aria-label={t('instance.contentRemove')}
                         title={t('instance.contentRemove')}
                       >
@@ -2401,7 +2503,10 @@ export function InstanceDetail(): ReactNode {
                 <GlassSelect
                   id="inst-edit-version"
                   value={editVersion}
-                  onValueChange={setEditVersion}
+                  onValueChange={(nextVersion) => {
+                    setEditVersion(nextVersion)
+                    setEditLoaderVersion(null)
+                  }}
                   options={versionOptions}
                   placeholder={t('instance.versionUnavailable')}
                   searchable

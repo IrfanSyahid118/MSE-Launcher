@@ -11,8 +11,22 @@ pub async fn downloads_cleanup(
     let task_id = uuid::Uuid::new_v4().to_string();
     let task_id_clone = task_id.clone();
     let paths = state.paths.clone();
+    let cancelled = crate::commands::launch::register_task(&task_id);
+    let task_guard = crate::commands::launch::ActiveTaskGuard::new(task_id.clone());
 
     tokio::spawn(async move {
+        let _guard = task_guard;
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            let err = launcher_types::LauncherErrorPayload::new(
+                launcher_types::ErrorCode::Cancelled,
+                "Pembersihan cache dibatalkan oleh pengguna.",
+            );
+            let _ = app.emit(
+                "task:error",
+                super::task_error_payload(&task_id_clone, &err),
+            );
+            return;
+        }
         let paths_for_task = paths.clone();
         match tokio::task::spawn_blocking(move || clean_temp_and_cache(&paths_for_task)).await {
             Ok((removed_files, freed_bytes)) => {

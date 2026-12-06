@@ -94,8 +94,10 @@ export function useUpdateInstance() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
         queryClient.invalidateQueries({ queryKey: ['content', 'updates', instance.id] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentPlan, instance.id] }),
         queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, instance.id] }),
         queryClient.invalidateQueries({ queryKey: ['servers', instance.id] }),
+        queryClient.invalidateQueries({ queryKey: ['instances', 'screenshots'] }),
       ])
     },
   })
@@ -107,9 +109,14 @@ export function useRemoveInstance() {
     mutationFn: (id) => invoke('instances:remove', { id }),
     onSuccess: async (_, id) => {
       queryClient.removeQueries({ queryKey: ['content', 'updates', id] })
+      queryClient.removeQueries({ queryKey: [...queryKeys.contentPlan, id] })
       queryClient.removeQueries({ queryKey: [...queryKeys.contentWorlds, id] })
       queryClient.removeQueries({ queryKey: ['servers', id] })
-      await queryClient.invalidateQueries({ queryKey: queryKeys.instances })
+      queryClient.removeQueries({ queryKey: ['instances', 'screenshots', id] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
+        queryClient.invalidateQueries({ queryKey: ['instances', 'screenshots'] }),
+      ])
     },
   })
 }
@@ -391,6 +398,7 @@ export function useInstallContent() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
         queryClient.invalidateQueries({ queryKey: ['content', 'updates', req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentPlan, req.instanceId] }),
         queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, req.instanceId] }),
       ])
     },
@@ -402,13 +410,16 @@ export function useRemoveContent() {
   return useMutation<
     Instance,
     unknown,
-    { instanceId: string; provider: ContentProviderId; projectId: string }
+    { instanceId: string; provider: ContentProviderId; projectId: string; worldId?: string }
   >({
     mutationFn: (req) => invoke('content:remove', req),
-    onSuccess: (_, req) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.instances })
-      void queryClient.invalidateQueries({ queryKey: ['content', 'updates', req.instanceId] })
-      void queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, req.instanceId] })
+    onSuccess: async (_, req) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
+        queryClient.invalidateQueries({ queryKey: ['content', 'updates', req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentPlan, req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, req.instanceId] }),
+      ])
     },
   })
 }
@@ -421,10 +432,13 @@ export function useToggleContent() {
     { instanceId: string; provider: ContentProviderId; projectId: string; enabled: boolean }
   >({
     mutationFn: (req) => invoke('content:toggle', req),
-    onSuccess: (_, req) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.instances })
-      void queryClient.invalidateQueries({ queryKey: ['content', 'updates', req.instanceId] })
-      void queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, req.instanceId] })
+    onSuccess: async (_, req) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
+        queryClient.invalidateQueries({ queryKey: ['content', 'updates', req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentPlan, req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, req.instanceId] }),
+      ])
     },
   })
 }

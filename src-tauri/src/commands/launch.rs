@@ -12,8 +12,39 @@ fn active_tasks() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     TASKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const PRE_CANCEL_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const PRE_CANCEL_MAX_ENTRIES: usize = 256;
+
+fn pre_cancelled_tasks() -> &'static Mutex<std::collections::VecDeque<(String, std::time::Instant)>>
+{
+    static PRE_CANCELLED: OnceLock<
+        Mutex<std::collections::VecDeque<(String, std::time::Instant)>>,
+    > = OnceLock::new();
+    PRE_CANCELLED.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn prune_pre_cancelled(pre: &mut std::collections::VecDeque<(String, std::time::Instant)>) {
+    let now = std::time::Instant::now();
+    pre.retain(|(_, ts)| now.saturating_duration_since(*ts) <= PRE_CANCEL_TTL);
+    while pre.len() >= PRE_CANCEL_MAX_ENTRIES {
+        pre.pop_front();
+    }
+}
+
 pub(crate) fn register_task(task_id: &str) -> Arc<AtomicBool> {
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let was_pre_cancelled = pre_cancelled_tasks()
+        .lock()
+        .map(|mut q| {
+            prune_pre_cancelled(&mut q);
+            if let Some(pos) = q.iter().position(|(id, _)| id == task_id) {
+                q.remove(pos);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    let cancelled = Arc::new(AtomicBool::new(was_pre_cancelled));
     if let Ok(mut tasks) = active_tasks().lock() {
         tasks.insert(task_id.to_string(), Arc::clone(&cancelled));
     }
@@ -35,15 +66,10 @@ impl Drop for ActiveTaskGuard {
         if let Ok(mut tasks) = active_tasks().lock() {
             tasks.remove(&self.task_id);
         }
+        if let Ok(mut pre) = pre_cancelled_tasks().lock() {
+            pre.retain(|(id, _)| id != &self.task_id);
+        }
     }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LaunchStartRequest {
-    pub instance_id: String,
-    pub version_id: String,
-    pub server_address: Option<String>,
 }
 
 #[tauri::command]
@@ -56,6 +82,7 @@ pub async fn launch_start(
 ) -> Result<Value, LauncherErrorPayload> {
     let task_id = Uuid::new_v4().to_string();
     let cancelled = register_task(&task_id);
+    let task_guard = ActiveTaskGuard::new(task_id.clone());
 
     let app_clone = app.clone();
     let task_id_clone = task_id.clone();
@@ -92,7 +119,7 @@ pub async fn launch_start(
     }
 
     tokio::spawn(async move {
-        let _guard = ActiveTaskGuard::new(task_id_clone.clone());
+        let _guard = task_guard;
         let app1 = app_clone.clone();
         let inst_id1 = inst_id_clone.clone();
         let on_log = move |lines: Vec<launcher_launch::LogLine>| {
@@ -110,7 +137,10 @@ pub async fn launch_start(
         let discord_exit = discord.clone();
         let launch_exit = launch_service.clone();
         let logs_exit = logs.clone();
+        let process_exited = Arc::new(AtomicBool::new(false));
+        let process_exited_cb = Arc::clone(&process_exited);
         let on_exit = move |code: Option<i32>| {
+            process_exited_cb.store(true, Ordering::Release);
             let discord_idle = discord_exit.clone();
             let launch_check = launch_exit.clone();
             tokio::spawn(async move {
@@ -180,8 +210,12 @@ pub async fn launch_start(
                     "stdout",
                     format!("Game berhasil diluncurkan (PID {}).", pid),
                 );
-                if let Some((name, ver, loader, icon_url)) = instance_info {
-                    discord.set_playing(name, ver, loader, icon_url);
+                if !process_exited.load(Ordering::Acquire)
+                    && launch_service.is_running(&inst_id_clone).await
+                {
+                    if let Some((name, ver, loader, icon_url)) = instance_info {
+                        discord.set_playing(name, ver, loader, icon_url);
+                    }
                 }
                 let _ = app_clone.emit(
                     "task:done",
@@ -226,9 +260,19 @@ pub async fn launch_kill(
 
 #[tauri::command]
 pub async fn tasks_cancel(task_id: String) -> Result<(), LauncherErrorPayload> {
+    let mut found = false;
     if let Ok(tasks) = active_tasks().lock() {
         if let Some(c) = tasks.get(&task_id) {
             c.store(true, Ordering::Relaxed);
+            found = true;
+        }
+    }
+    if !found && !task_id.trim().is_empty() {
+        if let Ok(mut pre) = pre_cancelled_tasks().lock() {
+            prune_pre_cancelled(&mut pre);
+            if !pre.iter().any(|(id, _)| id == &task_id) {
+                pre.push_back((task_id, std::time::Instant::now()));
+            }
         }
     }
     Ok(())
@@ -289,5 +333,22 @@ mod tests {
             "Failed kill must not reset Discord RPC to idle"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_pre_cancelled_tasks_bounded_eviction_preserves_recent_entries() {
+        let fresh_recent = format!("recent-task-{}", Uuid::new_v4());
+        for i in 0..(PRE_CANCEL_MAX_ENTRIES + 5) {
+            let tid = format!("flood-{}-{}", i, Uuid::new_v4());
+            let _ = tasks_cancel(tid).await;
+        }
+        let _ = tasks_cancel(fresh_recent.clone()).await;
+        let _ = tasks_cancel(format!("extra-{}", Uuid::new_v4())).await;
+
+        let flag = register_task(&fresh_recent);
+        assert!(
+            flag.load(Ordering::Relaxed),
+            "Recent pre-cancelled task must be preserved by bounded eviction"
+        );
     }
 }

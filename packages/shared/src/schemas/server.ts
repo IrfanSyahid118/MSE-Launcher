@@ -1,13 +1,18 @@
 import { z } from 'zod'
 
-const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$/i
 const instanceIdSchema = z
   .string()
   .regex(/^[A-Za-z0-9._-]+$/)
   .min(1)
-  .max(64)
+  .max(128)
   .refine(
-    (value) => value !== '.' && value !== '..' && !WINDOWS_RESERVED_NAME.test(value),
+    (value) =>
+      value !== '.' &&
+      value !== '..' &&
+      !value.startsWith('.') &&
+      !value.endsWith('.') &&
+      !WINDOWS_RESERVED_NAME.test(value),
     'ID instance tidak valid.',
   )
 

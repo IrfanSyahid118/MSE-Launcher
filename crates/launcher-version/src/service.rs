@@ -96,6 +96,18 @@ impl VersionService {
         set
     }
 
+    fn upgrade_http_url(url: &str) -> String {
+        if let Some(rest) = url.strip_prefix("http://") {
+            let host = rest.split(['/', ':', '?']).next().unwrap_or("");
+            if host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost") {
+                return url.to_string();
+            }
+            format!("https://{}", rest)
+        } else {
+            url.to_string()
+        }
+    }
+
     async fn fetch_verified_json_bytes<T: serde::de::DeserializeOwned>(
         &self,
         url: &str,
@@ -104,7 +116,8 @@ impl VersionService {
         dest_root: &Path,
         dest_file: &Path,
     ) -> Result<T, LauncherErrorPayload> {
-        let resp = self.http.get(url).await?;
+        let upgraded_url = Self::upgrade_http_url(url);
+        let resp = self.http.get(&upgraded_url).await?;
         let bytes = resp.bytes().await.map_err(|e| {
             LauncherErrorPayload::network(format!("Gagal membaca respon dari {}: {}", url, e))
         })?;
@@ -278,8 +291,11 @@ impl VersionService {
                 .map(|m| m.len() == artifact.size)
                 .unwrap_or(false);
 
+        let dest_is_regular_file = fs::symlink_metadata(&dest)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false);
         if (explicit_url.is_empty() && base_url.is_empty())
-            || (missing_checksum && dest.is_file() && size_matches)
+            || (missing_checksum && dest_is_regular_file && size_matches)
         {
             return Ok(());
         }
@@ -346,8 +362,9 @@ impl VersionService {
                     &format!("{}.jar", client_version_id),
                 )?;
 
+                let upgraded_client_url = Self::upgrade_http_url(&client.url);
                 tasks.push(DownloadTask {
-                    url: client.url.clone(),
+                    url: upgraded_client_url,
                     destination: dest,
                     expected_sha1: if client.sha1.is_empty() {
                         None
@@ -414,7 +431,10 @@ impl VersionService {
                 let size_matches = expected_size
                     .map(|sz| dest.metadata().map(|m| m.len() == sz).unwrap_or(false))
                     .unwrap_or(true);
-                if dest.is_file() && !has_sha1 && size_matches {
+                let dest_is_regular_file = fs::symlink_metadata(&dest)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false);
+                if dest_is_regular_file && !has_sha1 && size_matches {
                     continue;
                 }
 
@@ -584,7 +604,8 @@ mod tests {
 
     #[test]
     fn test_build_download_tasks_loader() {
-        let paths = DataPaths::default_from_env();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(temp.path());
         let service = VersionService::new(paths);
         let detail = MojangVersionDetail {
             id: "fabric-loader-0.16.0-1.20.1".to_string(),
@@ -631,7 +652,8 @@ mod tests {
         use crate::{MojangRule, MojangRuleOs};
         use std::collections::HashMap;
 
-        let paths = DataPaths::default_from_env();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(temp.path());
         let service = VersionService::new(paths);
 
         let mut linux_classifiers = HashMap::new();

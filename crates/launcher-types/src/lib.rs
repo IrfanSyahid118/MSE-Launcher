@@ -94,7 +94,19 @@ impl LauncherErrorPayload {
     }
 
     pub fn network(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::Network, message)
+        Self {
+            code: ErrorCode::Network,
+            message: message.into(),
+            retryable: Some(true),
+        }
+    }
+
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::RateLimited,
+            message: message.into(),
+            retryable: Some(true),
+        }
     }
 
     pub fn file_system(message: impl Into<String>) -> Self {

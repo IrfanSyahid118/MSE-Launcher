@@ -4,23 +4,32 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+fn atomic_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Menulis data serializable ke berkas secara atomik.
 /// Menulis ke file sementara dengan ekstensi unik di folder yang sama, lalu me-rename secara atomik.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), LauncherErrorPayload> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            LauncherErrorPayload::internal(format!("Gagal membuat folder {:?}: {}", parent, e))
-        })?;
-    }
+    let parent = atomic_parent_dir(path);
+    fs::create_dir_all(parent).map_err(|e| {
+        LauncherErrorPayload::internal(format!("Gagal membuat folder {:?}: {}", parent, e))
+    })?;
 
     let serialized = serde_json::to_string_pretty(value).map_err(|e| {
         LauncherErrorPayload::internal(format!("Gagal serialisasi JSON untuk {:?}: {}", path, e))
     })?;
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let mut stem_end = stem.len().min(200);
+    while stem_end > 0 && !stem.is_char_boundary(stem_end) {
+        stem_end -= 1;
+    }
     let temp_name = format!(
         "{}.tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        &stem[..stem_end],
         uuid::Uuid::new_v4().simple()
     );
     let temp_path = parent.join(temp_name);
@@ -65,8 +74,15 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Lau
 
 /// Mengarantina berkas yang korup/tidak valid dengan me-rename menjadi `*.corrupt-<timestamp>-<nonce>`.
 pub fn quarantine_corrupt_file(path: &Path) -> Result<Option<PathBuf>, LauncherErrorPayload> {
-    if fs::symlink_metadata(path).is_err() {
-        return Ok(None);
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(LauncherErrorPayload::file_system(format!(
+                "Gagal memeriksa berkas {:?} sebelum karantina: {}",
+                path, e
+            )));
+        }
     }
 
     let timestamp = Utc::now().format("%Y%m%dT%H%M%S%9fZ").to_string();
@@ -180,6 +196,15 @@ mod tests {
         assert!(
             corrupt_found,
             "Quarantined file must exist with .corrupt- prefix"
+        );
+    }
+
+    #[test]
+    fn test_atomic_parent_dir_handles_bare_relative_filename() {
+        assert_eq!(atomic_parent_dir(Path::new("config.json")), Path::new("."));
+        assert_eq!(
+            atomic_parent_dir(Path::new("dir/config.json")),
+            Path::new("dir")
         );
     }
 }

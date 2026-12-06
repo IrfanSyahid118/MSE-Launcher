@@ -77,8 +77,48 @@ pub fn extract_zip_with_limit(
     }
 
     let mut extracted_paths = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut seen_case_folded: HashSet<String> = HashSet::new();
     let mut total_uncompressed_bytes: u64 = 0;
+
+    fn create_dir_tracked(
+        dir: &Path,
+        base: &Path,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> Result<(), LauncherErrorPayload> {
+        let Ok(rel) = dir.strip_prefix(base) else {
+            fs::create_dir_all(dir).map_err(|e| {
+                LauncherErrorPayload::file_system(format!("Gagal membuat folder: {}", e))
+            })?;
+            return Ok(());
+        };
+        let mut curr = base.to_path_buf();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(part) = comp {
+                curr.push(part);
+                match fs::symlink_metadata(&curr) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(LauncherErrorPayload::invalid_input(format!(
+                                "Jalur folder konflik dengan file/symlink: {:?}",
+                                curr
+                            )));
+                        }
+                    }
+                    Err(_) => {
+                        fs::create_dir(&curr).map_err(|e| {
+                            LauncherErrorPayload::file_system(format!(
+                                "Gagal membuat folder: {}",
+                                e
+                            ))
+                        })?;
+                        created_dirs.push(curr.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     let res: Result<(), LauncherErrorPayload> = (|| {
         for i in 0..archive.len() {
@@ -96,7 +136,15 @@ pub fn extract_zip_with_limit(
                 })?
                 .to_string();
 
-            if exclusions.iter().any(|ex| raw_name.starts_with(ex)) {
+            let normalized_raw = raw_name.trim_start_matches("./");
+            if exclusions.iter().any(|ex| {
+                let ex_trim = ex.trim_end_matches('/');
+                normalized_raw.eq_ignore_ascii_case(ex_trim)
+                    || (normalized_raw
+                        .get(..ex_trim.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ex_trim))
+                        && normalized_raw.as_bytes().get(ex_trim.len()) == Some(&b'/'))
+            }) {
                 continue;
             }
 
@@ -137,16 +185,21 @@ pub fn extract_zip_with_limit(
                 ))
             })?;
 
-            let folded_key = format!(
-                "{}:{}",
-                if is_dir_entry { "D" } else { "F" },
-                trimmed_rel.to_lowercase()
-            );
-            if !is_dir_entry && !seen_case_folded.insert(folded_key) {
+            let folded_path = trimmed_rel.to_lowercase();
+            let entry_kind = if is_dir_entry { "D" } else { "F" };
+            let conflict_kind = if is_dir_entry { "F" } else { "D" };
+            let conflict_key = format!("{}:{}", conflict_kind, folded_path);
+            let own_key = format!("{}:{}", entry_kind, folded_path);
+            if seen_case_folded.contains(&conflict_key)
+                || (!is_dir_entry && !seen_case_folded.insert(own_key.clone()))
+            {
                 return Err(LauncherErrorPayload::invalid_input(format!(
                     "Konflik duplikasi atau tabrakan huruf besar/kecil entri ZIP: '{}'",
                     raw_name
                 )));
+            }
+            if is_dir_entry {
+                seen_case_folded.insert(own_key);
             }
 
             let _ = enclosed_name;
@@ -154,9 +207,7 @@ pub fn extract_zip_with_limit(
             launcher_security::ensure_descendants_no_symlink(&canonical_dest, &target_path)?;
 
             if is_dir_entry {
-                fs::create_dir_all(&target_path).map_err(|e| {
-                    LauncherErrorPayload::file_system(format!("Gagal membuat folder: {}", e))
-                })?;
+                create_dir_tracked(&target_path, &canonical_dest, &mut created_dirs)?;
                 if !launcher_security::canonical_starts_with(&target_path, &canonical_dest)? {
                     return Err(LauncherErrorPayload::invalid_input(
                         "Pelanggaran isolasi direktori pada folder ZIP.",
@@ -170,12 +221,7 @@ pub fn extract_zip_with_limit(
                 })?;
 
                 if !parent.exists() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        LauncherErrorPayload::file_system(format!(
-                            "Gagal membuat folder parent: {}",
-                            e
-                        ))
-                    })?;
+                    create_dir_tracked(parent, &canonical_dest, &mut created_dirs)?;
                 }
 
                 launcher_security::ensure_descendants_no_symlink(&canonical_dest, parent)?;
@@ -240,22 +286,11 @@ pub fn extract_zip_with_limit(
             for path in &extracted_paths {
                 let _ = fs::remove_file(path);
             }
-            fn prune_empty_subdirs(dir: &Path, base: &Path) {
-                if let Ok(entries) = fs::read_dir(dir) {
-                    for entry in entries.flatten() {
-                        let Ok(ft) = entry.file_type() else {
-                            continue;
-                        };
-                        if ft.is_dir() {
-                            prune_empty_subdirs(&entry.path(), base);
-                        }
-                    }
-                }
-                if dir != base {
+            for dir in created_dirs.iter().rev() {
+                if dir != &canonical_dest {
                     let _ = fs::remove_dir(dir);
                 }
             }
-            prune_empty_subdirs(&canonical_dest, &canonical_dest);
             Err(e)
         }
     }
@@ -503,5 +538,30 @@ mod tests {
         activate_resourcepack_in_options(&malformed, "SkinPack.zip").unwrap();
         let repaired = std::fs::read_to_string(&malformed).unwrap();
         assert!(repaired.contains("resourcePacks:[\"file/SkinPack.zip\"]"));
+    }
+
+    #[test]
+    fn test_extract_zip_non_ascii_exclusions_no_panic() {
+        let temp_dir = tempdir().unwrap();
+        let zip_path = temp_dir.path().join("unicode.zip");
+        let dest_dir = temp_dir.path().join("out");
+
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            // Multi-byte emoji straddling byte index 8 (len of "META-INF")
+            zip.start_file("assets/🎉icon.png", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"pngdata").unwrap();
+            zip.start_file("META-INF/MANIFEST.MF", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"Manifest-Version: 1.0").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let extracted = extract_zip(&zip_path, &dest_dir, &["META-INF/"]).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert!(dest_dir.join("assets").join("🎉icon.png").exists());
+        assert!(!dest_dir.join("META-INF").join("MANIFEST.MF").exists());
     }
 }

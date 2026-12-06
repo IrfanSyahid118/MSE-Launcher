@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { LauncherError, usernameSchema } from '@mc/shared'
 import type { DeviceCodeInfo } from '@mc/shared'
@@ -55,6 +55,17 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps): React
     setDeviceCode(null)
     setMicrosoftError(null)
   }
+
+  useEffect(() => {
+    if (!open) {
+      reset()
+    }
+    // Cancel in-flight Microsoft polling on external close or unmount.
+    return () => {
+      cancelMicrosoftSignIn()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open])
 
   const handleOpenChange = (next: boolean): void => {
     if (!next) {
@@ -123,16 +134,19 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps): React
           {
             onSuccess: async (account) => {
               microsoftTaskIdRef.current = null
+              if (microsoftAbortedRef.current) return
               try {
                 await setActiveAccount.mutateAsync(account.id)
               } catch {
                 // Account is already saved and selectable from the account menu.
               }
+              if (microsoftAbortedRef.current) return
               pushToast(t('account.microsoftSuccess', { username: account.username }))
               handleOpenChange(false)
             },
             onError: (error) => {
               microsoftTaskIdRef.current = null
+              if (microsoftAbortedRef.current) return
               if (error instanceof LauncherError && error.code === 'CANCELLED') {
                 setDeviceCode(null)
                 return
@@ -221,8 +235,18 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps): React
                 size="sm"
                 variant="ghost"
                 onClick={() => {
-                  void navigator.clipboard.writeText(deviceCode.userCode)
-                  pushToast(t('account.codeCopied'))
+                  const write = navigator.clipboard?.writeText?.bind(navigator.clipboard)
+                  if (!write) {
+                    pushToast(t('error.unknown'), 'error')
+                    return
+                  }
+                  void write(deviceCode.userCode)
+                    .then(() => {
+                      pushToast(t('account.codeCopied'))
+                    })
+                    .catch(() => {
+                      pushToast(t('error.unknown'), 'error')
+                    })
                 }}
               >
                 {t('account.copyCode')}

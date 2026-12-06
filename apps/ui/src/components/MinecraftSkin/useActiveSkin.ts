@@ -134,14 +134,13 @@ export function useActiveSkin(account: Account | null | undefined): ActiveSkinIn
     effectiveType = 'steve'
   }
 
-  const isSlim =
-    effectiveType === 'alex'
+  const isSlim = account.skinVariant
+    ? account.skinVariant === 'slim'
+    : effectiveType === 'alex'
       ? true
       : effectiveType === 'steve'
         ? false
-        : account.skinVariant
-          ? account.skinVariant === 'slim'
-          : skinSlim
+        : skinSlim
 
   if (effectiveType === 'steve') {
     return {
@@ -205,6 +204,7 @@ export function useActiveSkin(account: Account | null | undefined): ActiveSkinIn
 
 /** Memilih tipe skin untuk akun tertentu (atau tamu bila belum masuk). */
 export function useSelectSkinType(account: Account | null | undefined): (type: SkinType) => void {
+  const updateAccountSkin = useUpdateAccountSkin()
   const setSelectedSkin = useAppStore((state) => state.setSelectedSkin)
   const setSelectedSkinType = useAppStore((state) => state.setSelectedSkinType)
   const setAccountSkinType = useAppStore((state) => state.setAccountSkinType)
@@ -220,6 +220,14 @@ export function useSelectSkinType(account: Account | null | undefined): (type: S
     }
     if (account) {
       setAccountSkinType(account.id, type)
+      if (type === 'steve' || type === 'alex') {
+        updateAccountSkin.mutate({
+          accountId: account.id,
+          skinData: type === 'alex' ? getAlexSkinDataUrl() : getSteveSkinDataUrl(),
+          skinVariant: type === 'alex' ? 'slim' : 'classic',
+          capeData: account.capeUrl,
+        })
+      }
     }
     setSelectedSkinType(type)
   }
@@ -242,11 +250,27 @@ export function useUploadAccountSkin(
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
+    if (file.type && file.type !== 'image/png' && !file.name.toLowerCase().endsWith('.png')) {
+      pushToast(t('skin.pngOnlyError'), 'error')
+      return
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      pushToast(t('skin.readFileError'), 'error')
+      return
+    }
     const reader = new FileReader()
+    reader.onerror = () => {
+      pushToast(t('error.unknown'), 'error')
+    }
     reader.onload = (event) => {
       const dataUrl = event.target?.result
       if (typeof dataUrl !== 'string') return
       if (account) {
+        const store = useAppStore.getState()
+        const prevCustomSkin = store.customSkinsByAccount[account.id]
+        const prevAccountType = store.accountSkinTypes[account.id]
+        const prevSelectedType = store.selectedSkinType
+
         setAccountCustomSkin(account.id, dataUrl)
         setAccountSkinType(account.id, 'custom')
         setSelectedSkinType('custom')
@@ -262,6 +286,9 @@ export function useUploadAccountSkin(
               pushToast(t('account.skin.loaded'))
             },
             onError: (error) => {
+              setAccountCustomSkin(account.id, prevCustomSkin ?? null)
+              setAccountSkinType(account.id, prevAccountType ?? null)
+              setSelectedSkinType(prevSelectedType)
               pushToast(errorMessage(error, t('error.unknown')), 'error')
             },
           },

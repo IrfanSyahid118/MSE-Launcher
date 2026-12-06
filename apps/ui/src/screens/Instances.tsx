@@ -64,6 +64,11 @@ export function Instances(): ReactNode {
       pushToast(t('play.reason.account'), 'error')
       return
     }
+    if (!instance.minecraftVersion) {
+      pushToast(t('home.play.unavailable'), 'error')
+      navigate(`/instances/${instance.id}`)
+      return
+    }
     launchInFlightRef.current = true
     setStartingInstanceId(instance.id)
     setLaunchInstanceId(instance.id)
@@ -235,7 +240,11 @@ export function Instances(): ReactNode {
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') navigate(`/instances/${instance.id}`)
+                  if (e.target !== e.currentTarget) return
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    navigate(`/instances/${instance.id}`)
+                  }
                 }}
               >
                 <div className={styles.listLeft}>
@@ -248,7 +257,7 @@ export function Instances(): ReactNode {
                       <span style={{ textTransform: 'uppercase' }}>{instance.loader.type}</span>
                       <span>·</span>
                       <span>
-                        {instance.lastPlayedAt
+                        {instance.lastPlayedAt && !Number.isNaN(Date.parse(instance.lastPlayedAt))
                           ? t('instances.lastPlayed', {
                               date: new Date(instance.lastPlayedAt).toLocaleDateString(),
                             })
@@ -275,7 +284,12 @@ export function Instances(): ReactNode {
                     size="sm"
                     variant="primary"
                     icon={<Play size={13} aria-hidden />}
-                    disabled={startingInstanceId !== null || launchTaskId !== null || isGameRunning}
+                    disabled={
+                      !instance.minecraftVersion ||
+                      startingInstanceId !== null ||
+                      launchTaskId !== null ||
+                      isGameRunning
+                    }
                     onClick={(e) => {
                       e.stopPropagation()
                       handleLaunch(instance)
@@ -297,10 +311,14 @@ export function Instances(): ReactNode {
         <div className={styles.empty}>
           <Box size={38} color="var(--accent)" aria-hidden />
           <h2 className={styles.emptyText}>
-            {search ? t('instances.emptySearch') : t('instances.empty')}
+            {search.trim() !== '' || selectedLoader !== 'all'
+              ? t('instances.emptySearch')
+              : t('instances.empty')}
           </h2>
           <p className={styles.emptyHint}>
-            {search ? t('instances.emptySearchHint') : t('instances.createFirst')}
+            {search.trim() !== '' || selectedLoader !== 'all'
+              ? t('instances.emptySearchHint')
+              : t('instances.createFirst')}
           </p>
           <div className={styles.emptyActions}>
             <GlassButton

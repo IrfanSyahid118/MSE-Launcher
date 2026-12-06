@@ -34,12 +34,16 @@ pub(crate) fn task_error_payload(
     task_id: &str,
     e: &launcher_types::LauncherErrorPayload,
 ) -> serde_json::Value {
+    let retryable = e.retryable.unwrap_or(matches!(
+        e.code,
+        launcher_types::ErrorCode::Network | launcher_types::ErrorCode::RateLimited
+    ));
     serde_json::json!({
         "taskId": task_id,
         "error": {
             "code": serde_json::to_value(e.code).unwrap_or_else(|_| serde_json::json!("INTERNAL")),
             "message": e.message,
-            "retryable": false,
+            "retryable": retryable,
         }
     })
 }

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
+import { useSearchParams } from 'react-router'
 import {
   ArrowLeft,
   Check,
@@ -103,18 +104,23 @@ function formatCount(value: number): string {
   return String(value)
 }
 
-function relativeTime(iso: string | null | undefined): string | null {
+function relativeTime(
+  iso: string | null | undefined,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
+): string | null {
   if (!iso) return null
   const time = Date.parse(iso)
   if (Number.isNaN(time)) return null
   const days = Math.floor((Date.now() - time) / 86_400_000)
-  if (days < 1) return 'today'
-  if (days === 1) return 'yesterday'
-  if (days < 30) return `${days} days ago`
+  if (days < 1) return t('browse.time.today')
+  if (days === 1) return t('browse.time.yesterday')
+  if (days < 30) return t('browse.time.daysAgo', { count: days })
   const months = Math.round(days / 30)
-  if (months < 12) return months === 1 ? 'last month' : `${months} months ago`
+  if (months < 12) {
+    return months === 1 ? t('browse.time.lastMonth') : t('browse.time.monthsAgo', { count: months })
+  }
   const years = Math.round(days / 365)
-  return years <= 1 ? 'last year' : `${years} years ago`
+  return years <= 1 ? t('browse.time.lastYear') : t('browse.time.yearsAgo', { count: years })
 }
 
 type BodyBlock =
@@ -241,8 +247,20 @@ export function Browse(): ReactNode {
   const curseForgeReady = integrationsQuery.data?.curseforge.configured ?? false
   const setBreadcrumb = useAppStore((state) => state.setBreadcrumb)
 
+  const [searchParams] = useSearchParams()
+  const tabParam = searchParams.get('tab') as ContentType | null
+  const validTab =
+    tabParam && CATEGORY_TABS.some((tab) => tab.id === tabParam) ? tabParam : 'modpack'
+
   const [provider, setProvider] = useState<ContentProviderId>('modrinth')
-  const [activeTab, setActiveTab] = useState<ContentType>('modpack')
+  const [activeTab, setActiveTab] = useState<ContentType>(validTab)
+
+  useEffect(() => {
+    if (tabParam && CATEGORY_TABS.some((tab) => tab.id === tabParam)) {
+      setActiveTab(tabParam)
+      setCategories([])
+    }
+  }, [tabParam])
   const [text, setText] = useState('')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
@@ -303,11 +321,14 @@ export function Browse(): ReactNode {
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
   const items = useMemo(() => {
-    if (!hideInstalled || !instance) return allItems
+    if (!hideInstalled || !instance || activeTab === 'modpack') return allItems
     return allItems.filter(
-      (item) => !instance.content.some((entry) => entry.projectId === item.id),
+      (item) =>
+        !instance.content.some(
+          (entry) => entry.projectId === item.id && entry.provider === item.provider,
+        ),
     )
-  }, [allItems, hideInstalled, instance])
+  }, [allItems, hideInstalled, instance, activeTab])
 
   const versionsQuery = useContentVersions(
     activeProject?.provider ?? provider,
@@ -371,11 +392,16 @@ export function Browse(): ReactNode {
 
   useEffect(() => {
     setPage(1)
-  }, [provider, activeTab, sort, debouncedText, pageSize, categories])
+  }, [provider, activeTab, sort, debouncedText, pageSize, categories, instance?.id])
 
   useEffect(() => {
     setVersionPage(1)
   }, [channel, gameVersion, activeProject?.id])
+
+  useEffect(() => {
+    setChannel('all')
+    setGameVersion('all')
+  }, [activeProject?.id])
 
   useEffect(() => {
     if (!activeProject) {
@@ -398,11 +424,11 @@ export function Browse(): ReactNode {
         : { label: activeProject.title },
     ]
     if (activeVersion) {
-      trail.push({ label: `Version ${activeVersion.name}` })
+      trail.push({ label: t('browse.versionBreadcrumb', { name: activeVersion.name }) })
     }
     setBreadcrumb(trail)
     return () => setBreadcrumb(null)
-  }, [activeProject, activeVersion, setBreadcrumb])
+  }, [activeProject, activeVersion, setBreadcrumb, t])
 
   const toggleCategory = (category: string): void => {
     setCategories((prev) =>
@@ -661,7 +687,7 @@ export function Browse(): ReactNode {
                               type="button"
                               className={styles.rowSurface}
                               onClick={() => openProject(item)}
-                              aria-label={`Open ${item.title}`}
+                              aria-label={t('browse.openProjectAria', { title: item.title })}
                             />
                             <div className={styles.rowIcon}>
                               {item.iconUrl ? (
@@ -744,7 +770,7 @@ export function Browse(): ReactNode {
                 <div className={styles.versionMeta}>
                   <span>
                     {activeVersion.gameVersions[0] ?? 'Minecraft'} ·{' '}
-                    {relativeTime(activeVersion.publishedAt) ?? t('common.unknown')}
+                    {relativeTime(activeVersion.publishedAt, t) ?? t('common.unknown')}
                   </span>
                   <span className={styles.metaDot}>•</span>
                   <span>
@@ -756,11 +782,13 @@ export function Browse(): ReactNode {
                   type="button"
                   className={styles.primaryButton}
                   onClick={() => openInstallDialog(activeProject, activeVersion.id)}
-                  disabled={activeVersion.downloadUrl === null}
+                  disabled={activeVersion.downloadUrl === null || needsInstance(activeProject)}
                   title={
                     activeVersion.downloadUrl === null
                       ? t('browse.thirdPartyBlocked')
-                      : undefined
+                      : needsInstance(activeProject)
+                        ? t('browse.noInstancesHint')
+                        : undefined
                   }
                 >
                   <Download size={14} aria-hidden />
@@ -832,7 +860,7 @@ export function Browse(): ReactNode {
                     {latestPublished ? (
                       <>
                         <span className={styles.metaDot}>•</span>
-                        <span>{t('browse.updatedAt', { time: relativeTime(latestPublished) ?? '' })}</span>
+                        <span>{t('browse.updatedAt', { time: relativeTime(latestPublished, t) ?? '' })}</span>
                       </>
                     ) : null}
                     <span className={styles.tagMuted}>{t(TYPE_LABEL_KEY[activeProject.type])}</span>
@@ -919,7 +947,7 @@ export function Browse(): ReactNode {
                     }}
                   >
                     <ExternalLink size={13} aria-hidden />
-                    <span>Open on {PROVIDER_LABEL[activeProject.provider]}</span>
+                    <span>{t('browse.openOnProvider', { provider: PROVIDER_LABEL[activeProject.provider] })}</span>
                   </button>
                 </div>
               ) : projectTab === 'versions' ? (
@@ -1028,7 +1056,7 @@ export function Browse(): ReactNode {
                                 </span>
                               </td>
                               <td className={styles.mutedCell}>
-                                {relativeTime(version.publishedAt) ?? '-'}
+                                {relativeTime(version.publishedAt, t) ?? '-'}
                               </td>
                               <td className={styles.mutedCell}>{formatCount(version.downloads)}</td>
                               <td className={styles.alignEnd}>
@@ -1036,8 +1064,15 @@ export function Browse(): ReactNode {
                                   type="button"
                                   className={styles.iconButton}
                                   onClick={() => openInstallDialog(activeProject, version.id)}
+                                  disabled={version.downloadUrl === null || needsInstance(activeProject)}
                                   aria-label={t('browse.installVersionAria', { name: version.name })}
-                                  title={t('browse.installThisVersion')}
+                                  title={
+                                    version.downloadUrl === null
+                                      ? t('browse.thirdPartyBlocked')
+                                      : needsInstance(activeProject)
+                                        ? t('browse.noInstancesHint')
+                                        : t('browse.installThisVersion')
+                                  }
                                 >
                                   <Download size={14} aria-hidden />
                                 </button>
@@ -1076,6 +1111,13 @@ export function Browse(): ReactNode {
           project={installDialogItem}
           instance={instance}
           initialVersionId={installDialogVersionId}
+          onSwitchProvider={(nextProvider, queryText) => {
+            setProvider(nextProvider)
+            setText(queryText)
+            setActiveProject(null)
+            setActiveVersion(null)
+            setPage(1)
+          }}
         />
       ) : null}
     </div>

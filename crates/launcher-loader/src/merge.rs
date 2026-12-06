@@ -99,6 +99,11 @@ pub fn merge_version_detail(
                 jvm_args.extend(j.clone());
             }
         }
+        if let Some(ref c_legacy) = profile.minecraft_arguments {
+            for token in c_legacy.split_whitespace() {
+                game_args.push(serde_json::Value::String(token.to_string()));
+            }
+        }
 
         merged.arguments = Some(serde_json::json!({
             "game": game_args,

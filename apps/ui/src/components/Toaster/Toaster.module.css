@@ -10,6 +10,13 @@
   pointer-events: none;
 }
 
+@media (max-width: 1320px) {
+  .stack {
+    top: calc(var(--titlebar-height) + 12px);
+    bottom: auto;
+  }
+}
+
 .toast {
   display: grid;
   grid-template-columns: auto 1fr auto;

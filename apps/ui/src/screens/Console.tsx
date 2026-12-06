@@ -49,13 +49,26 @@ export function Console(): ReactNode {
 
   useEffect(() => {
     if (source !== 'launcher') return
+    let active = true
+    const beforeCount = useAppStore.getState().launcherLogs.length
     void invoke('logs:launcherHistory', undefined)
       .then((history) => {
-        if (Array.isArray(history)) {
+        if (!active || !Array.isArray(history)) return
+        const current = useAppStore.getState().launcherLogs
+        if (current.length <= beforeCount) {
           setLauncherLogs(history)
+          return
         }
+        const tailKeys = new Set(history.map((l) => `${l.time}|${l.stream}|${l.line}`))
+        const newLiveLines = current
+          .slice(beforeCount)
+          .filter((l) => !tailKeys.has(`${l.time}|${l.stream}|${l.line}`))
+        setLauncherLogs([...history, ...newLiveLines])
       })
       .catch(() => {})
+    return () => {
+      active = false
+    }
   }, [source, setLauncherLogs])
 
   const activeLines = source === 'minecraft' ? gameLines : launcherLines
@@ -308,7 +321,7 @@ export function Console(): ReactNode {
 
       <div className={styles.toolbar}>
         <div className={styles.toolbarFilters}>
-          <div className={styles.filterGroup} role="tablist" aria-label="Log source">
+          <div className={styles.filterGroup} role="tablist" aria-label={t('console.sourceAria')}>
             <button
               type="button"
               role="tab"
@@ -339,7 +352,7 @@ export function Console(): ReactNode {
             </button>
           </div>
 
-          <div className={styles.filterGroup} role="radiogroup" aria-label="Stream filter">
+          <div className={styles.filterGroup} role="radiogroup" aria-label={t('console.filterAria')}>
             {(['all', 'stdout', 'stderr', 'system'] as const).map((streamKey) => {
               const count = counts[streamKey]
               const isActive = filter === streamKey
@@ -432,7 +445,9 @@ export function Console(): ReactNode {
                 if (!entry) return null
                 return (
                   <div
-                    key={`${item.key}-${entry.time}`}
+                    key={item.key}
+                    ref={virtualizer.measureElement}
+                    data-index={item.index}
                     className={`${styles.line} ${styles[entry.stream]}`}
                     style={{ transform: `translateY(${item.start}px)` }}
                   >

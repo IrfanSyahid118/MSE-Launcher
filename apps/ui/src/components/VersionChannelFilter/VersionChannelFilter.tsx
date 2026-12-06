@@ -24,7 +24,11 @@ export function VersionChannelFilter({
   const { t } = useI18n()
 
   return (
-    <div className={`${styles.container} ${className || ''}`} role="group" aria-label="Version channel filter">
+    <div
+      className={`${styles.container} ${className || ''}`}
+      role="group"
+      aria-label={t('browse.versionChannelFilterAria')}
+    >
       <label className={`${styles.checkboxLabel} ${hideRelease ? styles.checkboxLabelActive : ''}`}>
         <input
           type="checkbox"

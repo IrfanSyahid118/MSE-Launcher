@@ -87,7 +87,7 @@
 .thumbWrap {
   width: 100%;
   aspect-ratio: 16 / 9;
-  background: var(--bg-elevated);
+  background: var(--surface-elevated);
   overflow: hidden;
 }
 

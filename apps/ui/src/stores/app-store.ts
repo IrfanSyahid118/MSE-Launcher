@@ -60,6 +60,9 @@ export function bufferTaskProgress(taskId: string, progress: ProgressEvent): voi
   const now = Date.now()
   pruneEarlyBuffer(now)
   const existing = earlyTaskBuffer.get(taskId)
+  if (existing) {
+    earlyTaskBuffer.delete(taskId)
+  }
   const logs = appendProgressLog(existing?.logs, progress.detail ?? progress.stage)
   earlyTaskBuffer.set(taskId, {
     ...existing,

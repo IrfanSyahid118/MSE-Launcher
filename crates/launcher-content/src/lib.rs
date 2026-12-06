@@ -809,21 +809,35 @@ mod tests {
                 modpack::ModpackInstallOptions::default(),
                 move |_, completed, total| {
                     if completed == 2 && total == 3 {
-                        if let Ok(list) = instances_obs.list() {
-                            if let Some(pending) = list.first() {
-                                let marker = paths_obs
-                                    .instances_dir
-                                    .join(&pending.id)
-                                    .join(launcher_storage::MODPACK_INSTALLING_MARKER);
-                                if pending.icon_url.as_deref() == Some(expected_obs.as_str())
-                                    && pending
-                                        .content
-                                        .first()
-                                        .is_some_and(|e| e.content_type == ContentType::Modpack)
-                                    && marker.exists()
-                                {
-                                    saw_early_icon_cb
-                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                        if let Ok(entries) = std::fs::read_dir(&paths_obs.instances_dir) {
+                            for entry in entries.flatten() {
+                                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                                    continue;
+                                }
+                                let Some(id) = entry.file_name().to_str().map(str::to_string)
+                                else {
+                                    continue;
+                                };
+                                if let Ok(pending) = instances_obs.get(&id) {
+                                    let marker = paths_obs
+                                        .instances_dir
+                                        .join(&pending.id)
+                                        .join(launcher_storage::MODPACK_INSTALLING_MARKER);
+                                    let hidden_from_list = instances_obs
+                                        .list()
+                                        .map(|l| l.iter().all(|i| i.id != pending.id))
+                                        .unwrap_or(false);
+                                    if pending.icon_url.as_deref() == Some(expected_obs.as_str())
+                                        && pending
+                                            .content
+                                            .first()
+                                            .is_some_and(|e| e.content_type == ContentType::Modpack)
+                                        && marker.exists()
+                                        && hidden_from_list
+                                    {
+                                        saw_early_icon_cb
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    }
                                 }
                             }
                         }
@@ -922,5 +936,188 @@ mod tests {
         // M5: validate world_id handling for saves
         let missing = launcher_security::safe_subpath(&saves_dir, "NoSuchWorld").unwrap();
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn test_cf_to_version_classifies_loaders_and_snapshots() {
+        let cf_file = curseforge::CfFile {
+            id: 42,
+            mod_id: 999,
+            display_name: "Example 1.0.0".to_string(),
+            file_name: "example-1.0.0.jar".to_string(),
+            release_type: 1,
+            file_date: Some("2025-01-01T00:00:00Z".to_string()),
+            download_count: Some(100),
+            download_url: Some("https://mediafilez.forgecdn.net/files/1/2/example.jar".to_string()),
+            hashes: vec![],
+            game_versions: vec![
+                "1.21.4".to_string(),
+                "1.21-rc1".to_string(),
+                "26.1-snapshot-1".to_string(),
+                "24w14a".to_string(),
+                "Client".to_string(),
+                "Server".to_string(),
+                "Java 21".to_string(),
+                "Fabric".to_string(),
+                "NeoForge".to_string(),
+            ],
+            dependencies: vec![],
+        };
+        let cv = curseforge::to_content_version(&cf_file);
+        assert_eq!(
+            cv.game_versions,
+            vec!["1.21.4", "1.21-rc1", "26.1-snapshot-1", "24w14a"]
+        );
+        assert_eq!(cv.loaders, vec!["fabric", "neoforge"]);
+    }
+
+    #[tokio::test]
+    async fn test_cf_plan_prefers_downloadable_release_dependency() {
+        let mut cf_files_map: std::collections::HashMap<String, Vec<serde_json::Value>> =
+            std::collections::HashMap::new();
+        cf_files_map.insert(
+            "100".to_string(),
+            vec![serde_json::json!({
+                "id": 1001,
+                "modId": 100,
+                "displayName": "MainMod 1.0",
+                "fileName": "mainmod-1.0.jar",
+                "releaseType": 1,
+                "fileDate": "2025-01-01T00:00:00Z",
+                "downloadCount": 10,
+                "downloadUrl": "https://cdn.example/mainmod.jar",
+                "hashes": [],
+                "gameVersions": ["1.20.4", "Fabric"],
+                "dependencies": [{ "modId": 200, "relationType": 3 }]
+            })],
+        );
+        cf_files_map.insert(
+            "200".to_string(),
+            vec![
+                serde_json::json!({
+                    "id": 2001,
+                    "modId": 200,
+                    "displayName": "DepLib 2.0-blocked",
+                    "fileName": "deplib-2.0.jar",
+                    "releaseType": 1,
+                    "fileDate": "2025-01-02T00:00:00Z",
+                    "downloadCount": 50,
+                    "downloadUrl": null,
+                    "hashes": [],
+                    "gameVersions": ["1.20.4", "Fabric"],
+                    "dependencies": []
+                }),
+                serde_json::json!({
+                    "id": 2002,
+                    "modId": 200,
+                    "displayName": "DepLib 1.9-alpha",
+                    "fileName": "deplib-1.9-alpha.jar",
+                    "releaseType": 3,
+                    "fileDate": "2025-01-01T12:00:00Z",
+                    "downloadCount": 50,
+                    "downloadUrl": "https://cdn.example/deplib-alpha.jar",
+                    "hashes": [],
+                    "gameVersions": ["1.20.4", "Fabric"],
+                    "dependencies": []
+                }),
+                serde_json::json!({
+                    "id": 2003,
+                    "modId": 200,
+                    "displayName": "DepLib 1.8-release",
+                    "fileName": "deplib-1.8.jar",
+                    "releaseType": 1,
+                    "fileDate": "2025-01-01T00:00:00Z",
+                    "downloadCount": 50,
+                    "downloadUrl": "https://cdn.example/deplib-1.8.jar",
+                    "hashes": [],
+                    "gameVersions": ["1.20.4", "Fabric"],
+                    "dependencies": []
+                }),
+            ],
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cf_files_map = std::sync::Arc::new(cf_files_map);
+        let cf_files_map_srv = cf_files_map.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/__shutdown" {
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                    );
+                    break;
+                }
+                let body = if path == "/v1/mods/100" {
+                    serde_json::json!({
+                        "data": { "id": 100, "name": "MainMod", "slug": "mainmod", "classId": 6 }
+                    })
+                    .to_string()
+                } else if path == "/v1/mods/100/files/1001" {
+                    serde_json::json!({ "data": cf_files_map_srv["100"][0] }).to_string()
+                } else if path == "/v1/mods/200" {
+                    serde_json::json!({
+                        "data": { "id": 200, "name": "DepLib", "slug": "deplib", "classId": 6 }
+                    })
+                    .to_string()
+                } else if path.starts_with("/v1/mods/200/files") {
+                    serde_json::json!({ "data": cf_files_map_srv["200"] }).to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{}", addr);
+        let cf_base = format!("{}/v1", base);
+        let temp = tempfile::tempdir().unwrap();
+        let paths = launcher_platform::DataPaths::new(temp.path());
+        let instances = launcher_storage::InstancesStore::new(paths);
+        let inst = instances
+            .create(launcher_types::CreateInstanceRequest {
+                name: "Test".to_string(),
+                minecraft_version: "1.20.4".to_string(),
+                loader: launcher_types::LoaderSpec {
+                    loader_type: launcher_types::LoaderType::Fabric,
+                    version: Some("0.15.0".to_string()),
+                },
+            })
+            .unwrap();
+        let http = launcher_net::HttpClient::new_loopback_test();
+        let plan = plan::build_install_plan_with_bases(
+            &http,
+            &inst,
+            launcher_types::ContentProviderId::Curseforge,
+            "100:1001",
+            "dummy-key",
+            &base,
+            &cf_base,
+        )
+        .await
+        .unwrap();
+
+        assert!(plan.target.downloadable);
+        assert_eq!(plan.dependencies.len(), 1);
+        assert!(plan.dependencies[0].downloadable);
+        assert_eq!(plan.dependencies[0].version.file_name, "deplib-1.8.jar");
+
+        let _ = http.get(&format!("{}/__shutdown", base)).await;
+        let _ = handle.join();
     }
 }

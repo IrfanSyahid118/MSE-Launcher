@@ -70,6 +70,11 @@ struct InnerState {
     logs_dir: PathBuf,
 }
 
+fn disk_write_lock() -> &'static Mutex<()> {
+    static DISK_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    DISK_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 #[derive(Clone)]
 pub struct LauncherLogStore {
     inner: Arc<Mutex<InnerState>>,
@@ -81,14 +86,18 @@ impl LauncherLogStore {
         let _ = fs::create_dir_all(&logs_dir);
         let log_file_path = logs_dir.join("launcher.log");
 
-        rotate_if_oversized(&log_file_path, &logs_dir.join("launcher.prev.log"));
+        let buffer = {
+            let _disk_guard = disk_write_lock().lock();
+            rotate_if_oversized(&log_file_path, &logs_dir.join("launcher.prev.log"));
 
-        let mut buffer = VecDeque::with_capacity(MAX_MEMORY_LINES);
-        for line in read_tail_lines(&log_file_path, 150) {
-            if let Some(parsed) = parse_persisted_line(&line) {
-                buffer.push_back(parsed);
+            let mut buffer = VecDeque::with_capacity(MAX_MEMORY_LINES);
+            for line in read_tail_lines(&log_file_path, 150) {
+                if let Some(parsed) = parse_persisted_line(&line) {
+                    buffer.push_back(parsed);
+                }
             }
-        }
+            buffer
+        };
 
         let store = Self {
             inner: Arc::new(Mutex::new(InnerState {
@@ -112,7 +121,11 @@ impl LauncherLogStore {
     }
 
     pub fn record_entry(&self, stream: &str, message: impl AsRef<str>) -> Option<LauncherLogLine> {
-        let sanitized = sanitize_log_text(message.as_ref().trim_end_matches(['\r', '\n']));
+        let single_line = message
+            .as_ref()
+            .trim_end_matches(['\r', '\n'])
+            .replace(['\r', '\n'], " ");
+        let sanitized = sanitize_log_text(&single_line);
         if sanitized.trim().is_empty() {
             return None;
         }
@@ -129,12 +142,18 @@ impl LauncherLogStore {
             time: Utc::now().to_rfc3339(),
         };
 
-        if let Ok(mut guard) = self.inner.lock() {
+        let log_file_path = if let Ok(mut guard) = self.inner.lock() {
             if guard.buffer.len() >= MAX_MEMORY_LINES {
                 guard.buffer.pop_front();
             }
             guard.buffer.push_back(entry.clone());
-            append_entry_to_disk(&guard.log_file_path, &entry);
+            Some(guard.log_file_path.clone())
+        } else {
+            None
+        };
+        if let Some(path) = log_file_path {
+            let _disk_guard = disk_write_lock().lock();
+            append_entry_to_disk(&path, &entry);
         }
 
         Some(entry)
@@ -355,10 +374,16 @@ impl LauncherLogStore {
             }
         }
 
-        fs::create_dir_all(&logs_dir).map_err(|e| {
-            LauncherErrorPayload::file_system(format!("Gagal membuat folder log: {}", e))
-        })?;
+        launcher_security::ensure_secure_dir(&logs_dir, false)?;
         let report_file = logs_dir.join(format!("diagnostic-{}.txt", ref_id));
+        launcher_security::ensure_descendants_no_symlink(&logs_dir, &report_file)?;
+        if let Ok(meta) = fs::symlink_metadata(&report_file) {
+            if meta.file_type().is_symlink() {
+                return Err(LauncherErrorPayload::invalid_input(
+                    "Target file laporan log tidak boleh berupa symlink.",
+                ));
+            }
+        }
         fs::write(&report_file, &report).map_err(|e| {
             LauncherErrorPayload::file_system(format!("Gagal menulis file laporan log: {}", e))
         })?;
@@ -382,6 +407,9 @@ fn format_log_line(entry: &LauncherLogLine) -> String {
 fn append_entry_to_disk(path: &PathBuf, entry: &LauncherLogLine) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
+        if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+            return;
+        }
     }
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return;
@@ -501,7 +529,12 @@ pub fn sanitize_log_text(input: &str) -> String {
     let patterns = PATTERNS.get_or_init(|| {
         vec![
             (
-                Regex::new(r#"(?i)(access[_-]?token|refresh[_-]?token|session[_-]?token|x-api-key|client[_-]?secret|mc_access_token)\s*([:=])\s*([^\s,"']+)"#)
+                Regex::new(r#"(?i)(access[_-]?token|refresh[_-]?token|session[_-]?token|x-api-key|client[_-]?secret|mc[_-]?access[_-]?token)\s*([:=])\s*"([^"]*)""#)
+                    .expect("valid debug token regex"),
+                "$1$2\"[REDACTED]\"",
+            ),
+            (
+                Regex::new(r#"(?i)(access[_-]?token|refresh[_-]?token|session[_-]?token|x-api-key|client[_-]?secret|mc[_-]?access[_-]?token)\s*([:=])\s*([^\s,"']+)"#)
                     .expect("valid token regex"),
                 "$1$2[REDACTED]",
             ),
@@ -539,16 +572,16 @@ pub fn sanitize_log_text(input: &str) -> String {
                 "$1<USER>$3",
             ),
             (
-                Regex::new(r"(?i)([A-Z]:\\{1,2}Users\\{1,2})([^\\/:*?\x22<>|\s]+)")
+                Regex::new(r"(?i)([A-Z]:\\{1,2}Users\\{1,2})([^\\/:*?\x22<>|\r\n]+)")
                     .expect("valid win path regex"),
                 "$1<USER>",
             ),
             (
-                Regex::new(r"(?i)([A-Z]:/Users/)([^/:*?\x22<>|\s]+)").expect("valid win slash path regex"),
+                Regex::new(r"(?i)([A-Z]:/Users/)([^/:*?\x22<>|\r\n]+)").expect("valid win slash path regex"),
                 "$1<USER>",
             ),
             (
-                Regex::new(r"(/(?:Users|home)/)([^/\s]+)").expect("valid unix path regex"),
+                Regex::new(r"(/(?:Users|home)/)([^/\r\n]+)").expect("valid unix path regex"),
                 "$1<USER>",
             ),
         ]
@@ -558,7 +591,12 @@ pub fn sanitize_log_text(input: &str) -> String {
     if let Ok(override_root) = std::env::var("MCLAUNCHER_DATA_ROOT") {
         let trimmed = override_root.trim();
         if !trimmed.is_empty() {
-            out = out.replace(trimmed, "<DATA_ROOT>");
+            let escaped = regex::escape(trimmed);
+            if let Ok(re) = Regex::new(&format!("(?i){}", escaped)) {
+                out = re.replace_all(&out, "<DATA_ROOT>").into_owned();
+            } else {
+                out = out.replace(trimmed, "<DATA_ROOT>");
+            }
         }
     }
     for (re, replacement) in patterns {
@@ -581,18 +619,27 @@ fn encode_diagnostic_code(
 }
 
 pub fn decode_diagnostic_code(code: &str) -> Result<String, LauncherErrorPayload> {
+    const MAX_DIAGNOSTIC_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
     let raw = code.trim().strip_prefix(DIAGNOSTIC_PREFIX).ok_or_else(|| {
         LauncherErrorPayload::invalid_input("Format kode diagnostik tidak valid.")
     })?;
     let bytes = decode_urlsafe_b64(raw).ok_or_else(|| {
         LauncherErrorPayload::invalid_input("Encoding Base64 kode diagnostik rusak.")
     })?;
-    let mut decoder = DeflateDecoder::new(&bytes[..]);
-    let mut out = String::new();
-    decoder.read_to_string(&mut out).map_err(|e| {
+    let mut decoder =
+        DeflateDecoder::new(&bytes[..]).take((MAX_DIAGNOSTIC_DECOMPRESSED_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    decoder.read_to_end(&mut buf).map_err(|e| {
         LauncherErrorPayload::invalid_input(format!("Gagal mendekompresi kode: {}", e))
     })?;
-    Ok(out)
+    if buf.len() > MAX_DIAGNOSTIC_DECOMPRESSED_BYTES {
+        return Err(LauncherErrorPayload::invalid_input(
+            "Ukuran kode diagnostik melebihi batas maksimum.",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        LauncherErrorPayload::invalid_input(format!("Kode diagnostik bukan UTF-8 valid: {}", e))
+    })
 }
 
 const B64_URL_ALPHABET: &[u8; 64] =
@@ -619,12 +666,8 @@ fn encode_urlsafe_b64(input: &[u8]) -> String {
 }
 
 fn decode_urlsafe_b64(input: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = input
-        .as_bytes()
-        .iter()
-        .copied()
-        .filter(|b| *b != b'=')
-        .collect();
+    let trimmed = input.trim_end_matches('=');
+    let bytes = trimmed.as_bytes();
     if bytes.is_empty() || bytes.len() % 4 == 1 {
         return None;
     }

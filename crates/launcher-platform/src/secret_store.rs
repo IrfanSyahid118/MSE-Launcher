@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "windows")]
 mod dpapi {
@@ -51,8 +51,11 @@ mod dpapi {
             return Ok(Vec::new());
         }
 
+        let cb_data = u32::try_from(data.len()).map_err(|_| {
+            LauncherErrorPayload::invalid_input("Ukuran data secrets melebihi batas u32 DPAPI.")
+        })?;
         let in_blob = DataBlob {
-            cb_data: data.len() as u32,
+            cb_data,
             pb_data: data.as_ptr() as *mut u8,
         };
         let mut out_blob = DataBlob {
@@ -105,8 +108,11 @@ mod dpapi {
             return Ok(Vec::new());
         }
 
+        let cb_data = u32::try_from(data.len()).map_err(|_| {
+            LauncherErrorPayload::invalid_input("Ukuran data secrets melebihi batas u32 DPAPI.")
+        })?;
         let in_blob = DataBlob {
-            cb_data: data.len() as u32,
+            cb_data,
             pb_data: data.as_ptr() as *mut u8,
         };
         let mut out_blob = DataBlob {
@@ -159,7 +165,7 @@ mod dpapi {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use zeroize::Zeroize;
+    use zeroize::{Zeroize, Zeroizing};
 
     const MAGIC_V1: &[u8; 8] = b"MLAESG01";
     const KEY_LEN: usize = 32;
@@ -200,12 +206,14 @@ mod dpapi {
                     e
                 ))
             })?;
-            file.write_all(bytes).map_err(|e| {
-                LauncherErrorPayload::file_system(format!(
-                    "Gagal menulis berkas kunci secrets: {}",
-                    e
-                ))
-            })?;
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| {
+                    LauncherErrorPayload::file_system(format!(
+                        "Gagal menulis berkas kunci secrets: {}",
+                        e
+                    ))
+                })?;
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -227,7 +235,12 @@ mod dpapi {
         create_if_missing: bool,
     ) -> Result<[u8; KEY_LEN], LauncherErrorPayload> {
         let key_path = key_path_for(secrets_path);
-        if key_path.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&key_path) {
+            if meta.file_type().is_symlink() {
+                return Err(LauncherErrorPayload::invalid_input(
+                    "Berkas kunci secrets tidak boleh berupa symlink.",
+                ));
+            }
             let mut raw = fs::read(&key_path).map_err(|e| {
                 LauncherErrorPayload::file_system(format!("Gagal membaca kunci secrets: {}", e))
             })?;
@@ -314,12 +327,16 @@ mod dpapi {
 
         let mut in_out = data.to_vec();
         key.seal_in_place_append_tag(nonce, Aad::from(MAGIC_V1), &mut in_out)
-            .map_err(|_| LauncherErrorPayload::internal("Gagal mengenkripsi secrets."))?;
+            .map_err(|_| {
+                in_out.zeroize();
+                LauncherErrorPayload::internal("Gagal mengenkripsi secrets.")
+            })?;
 
         let mut out = Vec::with_capacity(MAGIC_V1.len() + NONCE_LEN + in_out.len());
         out.extend_from_slice(MAGIC_V1);
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&in_out);
+        in_out.zeroize();
         Ok(out)
     }
 
@@ -364,10 +381,21 @@ mod dpapi {
     }
 }
 
+#[derive(Default)]
+struct SecretCache(HashMap<String, Zeroizing<String>>);
+
+impl Drop for SecretCache {
+    fn drop(&mut self) {
+        for (_, mut val) in self.0.drain() {
+            val.zeroize();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SecretStore {
     secrets_path: PathBuf,
-    cache: Arc<StdRwLock<HashMap<String, String>>>,
+    cache: Arc<StdRwLock<SecretCache>>,
     unquarantined_load_error: Arc<StdMutex<Option<String>>>,
 }
 
@@ -375,7 +403,7 @@ impl SecretStore {
     pub fn new(secrets_path: PathBuf) -> Self {
         let store = Self {
             secrets_path,
-            cache: Arc::new(StdRwLock::new(HashMap::new())),
+            cache: Arc::new(StdRwLock::new(SecretCache::default())),
             unquarantined_load_error: Arc::new(StdMutex::new(None)),
         };
         store.load_from_disk();
@@ -388,17 +416,34 @@ impl SecretStore {
     }
 
     fn load_from_disk(&self) {
-        if !self.secrets_path.exists() {
+        let meta = match fs::symlink_metadata(&self.secrets_path) {
+            Ok(meta) => meta,
+            Err(_) => return,
+        };
+        if meta.file_type().is_symlink() {
+            let err_msg = format!(
+                "Menolak membaca {} karena merupakan symlink.",
+                self.secrets_path.display()
+            );
+            eprintln!("[SecretStore] {}", err_msg);
+            if let Ok(mut guard) = self.unquarantined_load_error.lock() {
+                *guard = Some(err_msg);
+            }
             return;
         }
 
-        let load_res: Result<HashMap<String, String>, String> = (|| {
+        let load_res: Result<HashMap<String, Zeroizing<String>>, String> = (|| {
             let encrypted_bytes = fs::read(&self.secrets_path)
                 .map_err(|e| format!("gagal membaca {}: {}", self.secrets_path.display(), e))?;
             let mut decrypted_bytes = dpapi::decrypt_bytes(&encrypted_bytes, &self.secrets_path)
                 .map_err(|e| format!("gagal mendekripsi secrets.bin: {}", e.message))?;
             let parsed = serde_json::from_slice::<HashMap<String, String>>(&decrypted_bytes)
-                .map_err(|e| format!("gagal mem-parsing secrets json: {}", e));
+                .map_err(|e| format!("gagal mem-parsing secrets json: {}", e))
+                .map(|raw| {
+                    raw.into_iter()
+                        .map(|(k, v)| (k, Zeroizing::new(v)))
+                        .collect()
+                });
             decrypted_bytes.zeroize();
             parsed
         })();
@@ -406,7 +451,7 @@ impl SecretStore {
         match load_res {
             Ok(map) => {
                 if let Ok(mut cache) = self.cache.try_write() {
-                    *cache = map;
+                    cache.0 = map;
                 }
             }
             Err(err_msg) => {
@@ -429,10 +474,13 @@ impl SecretStore {
         }
     }
 
-    fn persist_to_disk(&self, map: &HashMap<String, String>) -> Result<(), LauncherErrorPayload> {
+    fn persist_to_disk(
+        &self,
+        map: &HashMap<String, Zeroizing<String>>,
+    ) -> Result<(), LauncherErrorPayload> {
         if let Ok(guard) = self.unquarantined_load_error.lock() {
             if let Some(ref reason) = *guard {
-                if self.secrets_path.exists() {
+                if fs::symlink_metadata(&self.secrets_path).is_ok() {
                     return Err(LauncherErrorPayload::file_system(format!(
                         "Menolak menimpa secrets.bin yang gagal dimuat: {}",
                         reason
@@ -441,7 +489,9 @@ impl SecretStore {
             }
         }
 
-        let mut json_bytes = serde_json::to_vec(map).map_err(|e| {
+        let serializable: HashMap<&str, &str> =
+            map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut json_bytes = serde_json::to_vec(&serializable).map_err(|e| {
             LauncherErrorPayload::internal(format!("Gagal encode secrets json: {}", e))
         })?;
 
@@ -498,22 +548,26 @@ impl SecretStore {
             let _ = fs::remove_file(&tmp);
             LauncherErrorPayload::file_system(format!("Gagal menyimpan secrets.bin: {}", e))
         })?;
+        if let Ok(mut guard) = self.unquarantined_load_error.lock() {
+            *guard = None;
+        }
 
         Ok(())
     }
 
-    pub fn get_sync(&self, key: &str) -> Option<String> {
-        self.cache.read().ok()?.get(key).cloned()
+    pub fn get_sync(&self, key: &str) -> Option<Zeroizing<String>> {
+        self.cache.read().ok()?.0.get(key).cloned()
     }
 
     pub fn set_sync(&self, key: &str, value: &str) -> Result<(), LauncherErrorPayload> {
         let mut cache = self.cache.write().map_err(|_| {
             LauncherErrorPayload::internal("Lock SecretStore mengalami poison error.")
         })?;
-        let mut next = cache.clone();
-        next.insert(key.to_string(), value.to_string());
-        self.persist_to_disk(&next)?;
-        if let Some(mut old_val) = cache.insert(key.to_string(), value.to_string()) {
+        let mut next = SecretCache(cache.0.clone());
+        let wrapped = Zeroizing::new(value.to_string());
+        next.0.insert(key.to_string(), wrapped.clone());
+        self.persist_to_disk(&next.0)?;
+        if let Some(mut old_val) = cache.0.insert(key.to_string(), wrapped) {
             old_val.zeroize();
         }
         Ok(())
@@ -523,33 +577,40 @@ impl SecretStore {
         let mut cache = self.cache.write().map_err(|_| {
             LauncherErrorPayload::internal("Lock SecretStore mengalami poison error.")
         })?;
-        if !cache.contains_key(key) {
+        if !cache.0.contains_key(key) {
             return Ok(());
         }
-        let mut next = cache.clone();
-        if let Some(mut removed_clone) = next.remove(key) {
+        let mut next = SecretCache(cache.0.clone());
+        if let Some(mut removed_clone) = next.0.remove(key) {
             removed_clone.zeroize();
         }
-        self.persist_to_disk(&next)?;
-        if let Some(mut old_val) = cache.remove(key) {
+        self.persist_to_disk(&next.0)?;
+        if let Some(mut old_val) = cache.0.remove(key) {
             old_val.zeroize();
         }
         Ok(())
     }
 
     #[allow(clippy::unused_async)]
-    pub async fn get(&self, key: &str) -> Option<String> {
+    pub async fn get(&self, key: &str) -> Option<Zeroizing<String>> {
         self.get_sync(key)
     }
 
-    #[allow(clippy::unused_async)]
     pub async fn set(&self, key: &str, value: &str) -> Result<(), LauncherErrorPayload> {
-        self.set_sync(key, value)
+        let store = self.clone();
+        let key_owned = key.to_string();
+        let val_owned = value.to_string();
+        tokio::task::spawn_blocking(move || store.set_sync(&key_owned, &val_owned))
+            .await
+            .map_err(|e| LauncherErrorPayload::internal(format!("Task SecretStore gagal: {e}")))?
     }
 
-    #[allow(clippy::unused_async)]
     pub async fn delete(&self, key: &str) -> Result<(), LauncherErrorPayload> {
-        self.delete_sync(key)
+        let store = self.clone();
+        let key_owned = key.to_string();
+        tokio::task::spawn_blocking(move || store.delete_sync(&key_owned))
+            .await
+            .map_err(|e| LauncherErrorPayload::internal(format!("Task SecretStore gagal: {e}")))?
     }
 }
 
@@ -580,15 +641,18 @@ mod tests {
         let path = tmp.path().join("secrets.bin");
         let store = SecretStore::new(path.clone());
 
-        assert_eq!(store.get("test_key").await, None);
+        assert_eq!(
+            store.get("test_key").await.as_deref().map(String::as_str),
+            None
+        );
 
         store
             .set("test_key", "super_secret_value")
             .await
             .expect("set failed");
         assert_eq!(
-            store.get("test_key").await,
-            Some("super_secret_value".to_string())
+            store.get("test_key").await.as_deref().map(String::as_str),
+            Some("super_secret_value")
         );
 
         let on_disk = fs::read(&path).expect("read failed");
@@ -598,12 +662,15 @@ mod tests {
 
         let store2 = SecretStore::new(path);
         assert_eq!(
-            store2.get("test_key").await,
-            Some("super_secret_value".to_string())
+            store2.get("test_key").await.as_deref().map(String::as_str),
+            Some("super_secret_value")
         );
 
         store2.delete("test_key").await.expect("delete failed");
-        assert_eq!(store2.get("test_key").await, None);
+        assert_eq!(
+            store2.get("test_key").await.as_deref().map(String::as_str),
+            None
+        );
     }
 
     #[test]
@@ -642,5 +709,11 @@ mod tests {
         );
         let preserved = fs::read(backups[0].path()).unwrap();
         assert_eq!(preserved, corrupt_payload);
+
+        // Ensure subsequent writes also succeed cleanly after recovery.
+        store
+            .set("second_key", "second_val")
+            .await
+            .expect("second write after recovery should succeed");
     }
 }
