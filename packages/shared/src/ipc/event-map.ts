@@ -22,8 +22,6 @@ export function installJobTitle(channel: IpcInvokeChannel): string {
       return 'Instalasi konten'
     case 'content:installModpack':
       return 'Instalasi modpack'
-    case 'java:ensure':
-      return 'Unduh Java'
     case 'launch:start':
       return 'Menyiapkan game'
     default:

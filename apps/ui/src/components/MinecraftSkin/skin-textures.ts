@@ -66,9 +66,9 @@ export interface ExtractedSkinResult {
   isSlim: boolean
 }
 
-/** Tekstur resmi 64x64 Steve Minecraft Java Edition (Base64 PNG). */
+/** Tekstur resmi 64x64 Steve Minecraft Java Edition (Base64 PNG, klasik 4px). */
 export const OFFICIAL_STEVE_SKIN =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAACXBIWXMAAA7EAAAOxAGVKw4bAAAHo0lEQVR4nO2aTYwcxRXHfzPqnp2ZntneYCeC1YYL5IAcEUNi2SGLyEr4EisHhFgkh9ywlIMPlnLgyJmDIw5ckBWRg3ESSw5SJBSJEDkfVlaLCQFLyEbkRJZBRqyzvTM9X92mc+ipmqqanu8eZpHmL1mu7nrdXf/3VbXzXoYhOHJ/OQLI5yya7RAxBmi2QzaPfXfg8y9e2coM+8Y8YY0ilM9ZlDoKEONaRxkCfrOtXTv5XHqrnCGyowiZhL+oNeXYzeV6yEOsEDd38JUwkgJq7VBaH7rhIK6/zhhJAU3F+mYoQLK7f11CYKgJ1YRnKgLAaye7upvLEdlRWuucGUbOAaq75zs5odYOWXZsvHabZccGkP9HdsS+H8xgyeliqAc0jWwvEqK4v+8HLDs2b23d0OROPPyQVMZBRkbd5yEm3GoHLOXixYv7JSPh1YyQEM+o7xFQzxCqXLMd8uEn1bmeE7LqAgV5cS+fs/BqDQBtG6y1QxkWh0t5SbrVDuR7zB3icCkvx+Ib6r15wVKzebMdSusIV1/K2fziiRPc+61vYhXLhPUqjVaA5+3x6t+3pTIoFaSVD5fy1DpKEPeEApdytlSAeZiaBzJH7i9Hpvt6tYYMgXMn13HdFQpL8XWj1U1snrfHy3++BsRWdUsFQA8jNSRUhUDsZf/6z//mHwJi4RAv9OzGcc6dXI9JuSs8c/4Sr107Ii3/u+tHeeb8JVx3hVY74NzJdc5uHNfIqe/0ag0ttKAbBvNG5vsPfiOCroW8WoMXTm1oQq67AsBf37sJwI8ffQiIPUDFS29exe2EgplUAekRIq8s5ey5J8HMg/fmIxGXZzeO4xSL1AKffT/gUNkmbGWI7Ii3tm7w8Le/A8D1jz/kpxs/kDK71XgrLNkOfr3OK1e3ZayrMS/CSr2etwKsn//oEXmSE+RLtgOOz261S7DVbHPjvx/TarZZyufk/h+2MpJ8LfApFR3ObhwH4lOiwOtbHxCEdwHIZrP87IffA+DFT7a+Yso6erT/2CMvaefXu7k/AOB5HgC3bt0abLF3340uXzqP5+3h1+tArFjXXWHz9C957MxfBj7+z3+/MPj9b7wRr8/3uXD1dRmem7/67USeNPQkKIi7rjvyS1XygDZOE6670vOtcTFUAYK4UMRBQLFcpu77QKwE4QWTYCYeIBZkhkAq8H2EvcUuNI0HZDaOXYgAWuEdlqx7sO2inKw1dliy7pFzAkKm1tjhnedL2gvD1VXwfS6/96ZcoOuusPnoKXAcrEolUR7AUrwsdF1wHH21HTl5//339fmjR7vjp54aKSdkBflRoSqoVFgDIFOtkqlWu0KOw+kH1qV7nn5gXSOTJI/jEK6uErpurJR+5E3cvh3/GybXBzIEVAsPumciU63y5f4+0NGm78dkXJfNxzexP/ootmZnzpS3KpWYsFiQ5xF2yMs50/K+H8v1W9QYSpjoR70giGPOtouSDMCX+/tdAp3FRuWyHFue1yN/d22t78JD1+11czEHuuVv3+4rOwg9CgiCugwJ4QFqHqg1dqRsUuhkqlXpBUlzg34kszyv6y0dXNh5R479eh2nWJTjHng35fyZAd/RvmneUGPctouaQqCrDDHOLkddl15e7r6ojxKyy8uafEZxeUB7xvK8nt1DXKtnAEF6kp0mMQRUJQgIb7DtojG/qxFXXV66tKEMTVEKNOt3nvW8PY20gPmHmHp/HEVkYbRk1w9RuayN1eyuubTvE5XLPfKJGDOTQzckxvUCy4x3AZHoxNywrVIlY1UqXeKmN6Aryox59UygKrOfZYX7Twpr5b6/AbD32RNA/zOBkOvFqURLSgLC/R0HlIOO9oxCOnRdjXw/i4ocIDCpIqzd3V3y+bxG0HEcfMMNfd+n2WySz+dxOlb1fZ/Hf5OTO0SsvAxQ63jUIVrhp1x/NiJY6x6ajv0+PqTFMg2uPb0rvcJSZEqFNTjxQc+iB8X5uDnAAmg2m5KcSVrMC5hjVe9qooQ4jEqFNdav1Ln2dLx9rl85RIs7muzGH8Vuk+H6s1XWrxzCLhQ1QsLigpy6A4j/+yXGBRZYYIEFFlggEQe6hQ2g+Pbbff+CrouTJoDjUFROl/Unnzzw3BZYYIEFFlhggfki9cOC2V9wp/Ea0C2ubm9vD/7mxYuR+B3x8j8uA/GPH2d+/aeZHGxm3u49TXm98lkl3cpyAmaugEnK68VymXq1yup9q8OFp8SB9ABxxhceMEtMHVf9+gvUuoLaX6BWlYKgztWf7KBB1PjNirCJEev/wzBSu/w4UCvHKtmkeoOcN2v8Kswq0QRVo0FIXQFJRMcpvVmVil5MAb3GmDJSzwGjkFW9xKzxhwCffz76By9e1H8vMH4XSEK9WpUhlIoCzB4i0UOQpAyzv+Bl76YuoNT41dK3Cr9e55y4eO65nlwwTstUah6gKkFNeGoyFHNqQdYk268fYNi9SZFKDjAt3dtDoM+VCmuUCmuJMmp5K6kfIO3y11eSBKF/bhi3xy/tU+HUIZDUXxAE9R7rDusv6HfgGbfaOy6mVoDZXwAxWZNwv/4Ck/igfoBZYGoFTNtfAMl5IK36/zCksgtM018ARa3Or8LsB1DHaeH/5actqe2IA5IAAAAASUVORK5CYII='
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAEaklEQVR42u1aMWsUQRg9UEECggqCCFolErRRYggGzGkKIWenpEgTBJugnYVimiA2SaWFqdKejU0KC5v8hPynlW/NW96++2Z37/bOzJ0z8JjZ2W83995838xkv+l0asr9O1cyw9L8tYzbuP786nElOtNeQLh770bGbRXgw4ulEmZKACas9bet7gB5wO7NjAew6/P1fyEAx76GgpEMhcBMCMAjzt5g5A0gqpOf9X3dXpsNAXQOYBhJIxyqZ2YO4JFnjwDZjYWrJaB/amKcSc7fvDyw5sPlARaBn9GQ0T0E21kd1SyPH2gAEW4zea3xXGjjhMmT32990cW4t9k5erOR/fq0nf3+8i6vf77fyvseLVzPvOdxrfMGi4y+KDxA3ZdH0ogaYSMO8oDd80iFQsILjeg2OtjdGTkjYUStvHxyUJC2thW7Nhvrs2e8d3F4qEBRCKAjBEIMjPjbpw9ysAcwQMqbVNkj+PrcBcAPsRojjzX8++u1YkNjS9vH9eUc67fnSjZY8uAJ/E4VQK/PXQDs2pi8imC1kTYRUIM0BOJn8T7eGd69NVdCtP8trj48yBgrKys5FhcXc9S+4PS0CA8W1vrsnr5fUfv+4+MsR79fCk9g7AKAOIRoIgCTZxHGLQALjToKD5i0AHMnJ4UAUXrAREOg3y+FQGsPeLZ8lBnsj1v9fPVHAfShBvj+xcPDEtQ9C/JnPzxkbyj1gyjjzK7Ut7c3CL7fRACo30QAvm+wH3tpfz9HQeiMKNxS+z37EkntY/KeADs7f8ECwK6pAB5B9Q5PACNyYXc3h7XZRa3WPrVXEVQsd+TJWyoFMExCAG6DDFBHSO09YqVR91ycAfIMvj+sABoSKoJOWkqoNOIiAI++J8BA7NNEx5Odt8p4q06+8oziAdpWQfhaXboQgCY9FqAqBDzv0f8+ddlTYdSmVQiwAFVzAENdmEdVbT17fdYjrf+IeQIUq0/TZXBUAXRWzz1AXVqWObZ3BSD7YQSA+w/lAereOgFWzQsGEGJyIO55g2fnLXWw0REN/Ss+sgC9Xi8z1O3QYKfQjY2KoZPcwEZISDN5Q1X8h4QYSgDb3na73RKpzc3NAaJmo7bWDq0Q7DkQAsTUhsOHbcwTPQG07QnQeA7AHh/klCCIe3bWrtoq80qCEQ3NKSwW93vEQ/HvCdFJJZVUUkkllVSmttgH0BD0Y0npXiqppJJKKqmkksq/Lq2Tq/QJzfsQMnUCDJ1eJwE4szw1X3jG4QHY5k4k/z81HtDvu9/5oiMcOl/g5RW95Gswtx9KhytiE8AjGTp/YBhIb3sChA5LxCgAvueHUux1ArinQ5zzAdEKUHfGQLPPlbn9JnA8peobQvEdYZwCtDlfUJXbDyU8+F4UHhBKnIZOmbC9EvVyf95yGM2yOEoIMLyRDpEdKfcXyyQYOl/g5faaCBCNB3jZYG8/EAqTUFLTC4MoBWh7vqCOfN08cO4CtD1fUJXbrzscFY0Abc4XhHL8VYchuN329/8B62Iv11n+SOUAAAAASUVORK5CYII='
 
 /** Tekstur resmi 64x64 Alex Minecraft Java Edition (Base64 PNG). */
 export const OFFICIAL_ALEX_SKIN =
@@ -120,11 +120,57 @@ function sliceFace(
 
   let hasPixels = false
   try {
-    const data = ctx.getImageData(0, 0, rect.w, rect.h).data
+    const imgData = ctx.getImageData(0, 0, rect.w, rect.h)
+    const data = imgData.data
     for (let i = 3; i < data.length; i += 4) {
       if ((data[i] ?? 0) > 0) {
         hasPixels = true
         break
+      }
+    }
+    // Three.js base-layer materials are opaque, so any transparent pixel in a base UV
+    // (such as slim-packed 3px arms rendered on a 4px Classic box) would show as black.
+    if (!isOverlay && hasPixels) {
+      let modified = false
+      for (let row = 0; row < rect.h; row++) {
+        let lastR = 0
+        let lastG = 0
+        let lastB = 0
+        let hasLast = false
+        for (let col = 0; col < rect.w; col++) {
+          const idx = (row * rect.w + col) * 4
+          if ((data[idx + 3] ?? 0) > 0) {
+            lastR = data[idx] ?? 0
+            lastG = data[idx + 1] ?? 0
+            lastB = data[idx + 2] ?? 0
+            hasLast = true
+          } else if (hasLast) {
+            data[idx] = lastR
+            data[idx + 1] = lastG
+            data[idx + 2] = lastB
+            data[idx + 3] = 255
+            modified = true
+          }
+        }
+        hasLast = false
+        for (let col = rect.w - 1; col >= 0; col--) {
+          const idx = (row * rect.w + col) * 4
+          if ((data[idx + 3] ?? 0) > 0) {
+            lastR = data[idx] ?? 0
+            lastG = data[idx + 1] ?? 0
+            lastB = data[idx + 2] ?? 0
+            hasLast = true
+          } else if (hasLast) {
+            data[idx] = lastR
+            data[idx + 1] = lastG
+            data[idx + 2] = lastB
+            data[idx + 3] = 255
+            modified = true
+          }
+        }
+      }
+      if (modified) {
+        ctx.putImageData(imgData, 0, 0)
       }
     }
   } catch {
@@ -157,9 +203,13 @@ function checkSlimModel(canvas: HTMLCanvasElement): boolean {
 /**
  * Memecah texture Minecraft menjadi permukaan 3D cuboid untuk base layer dan outer layer 3D.
  */
-export async function extractSkinFaces(skinSrc: string): Promise<ExtractedSkinResult | null> {
-  if (facesCache.has(skinSrc)) {
-    return facesCache.get(skinSrc)!
+export async function extractSkinFaces(
+  skinSrc: string,
+  slimOverride?: boolean,
+): Promise<ExtractedSkinResult | null> {
+  const cacheKey = `${skinSrc}::${slimOverride === undefined ? 'auto' : slimOverride ? 'slim' : 'classic'}`
+  if (facesCache.has(cacheKey)) {
+    return facesCache.get(cacheKey)!
   }
 
   return new Promise<ExtractedSkinResult | null>((resolve) => {
@@ -188,7 +238,7 @@ export async function extractSkinFaces(skinSrc: string): Promise<ExtractedSkinRe
           ctx.drawImage(canvas, 0, 16, 16, 16, 16, 48, 16, 16)
         }
 
-        const isSlim = checkSlimModel(canvas)
+        const isSlim = slimOverride ?? checkSlimModel(canvas)
 
         const headF = sliceFace(canvas, { x: 8, y: 8, w: 8, h: 8 })
         const headB = sliceFace(canvas, { x: 24, y: 8, w: 8, h: 8 })
@@ -415,7 +465,7 @@ export async function extractSkinFaces(skinSrc: string): Promise<ExtractedSkinRe
           hasOverlay,
           isSlim,
         }
-        setFacesCache(skinSrc, result)
+        setFacesCache(cacheKey, result)
         resolve(result)
       } catch {
         resolve(null)

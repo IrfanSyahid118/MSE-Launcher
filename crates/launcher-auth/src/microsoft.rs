@@ -21,7 +21,13 @@ const XSTS_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
 const MINECRAFT_LOGIN_URL: &str =
     "https://api.minecraftservices.com/authentication/login_with_xbox";
 const MINECRAFT_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
+const MINECRAFT_SKINS_URL: &str = "https://api.minecraftservices.com/minecraft/profile/skins";
 const SCOPE: &str = "XboxLive.signin offline_access";
+
+pub enum MicrosoftSkinSource<'a> {
+    PngBytes(&'a [u8]),
+    Url(&'a str),
+}
 
 #[derive(Debug, Deserialize)]
 struct DeviceCodeResponse {
@@ -76,21 +82,15 @@ struct MinecraftLoginResponse {
     expires_in: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct MojangSkin {
-    #[serde(default)]
-    id: Option<String>,
     #[serde(default)]
     state: Option<String>,
     url: String,
     #[serde(default)]
     variant: Option<String>,
-    #[serde(default)]
-    alias: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct MojangCape {
     #[serde(default)]
@@ -136,7 +136,13 @@ pub struct MicrosoftAuthService {
     accounts: AccountsStore,
     secrets: SecretStore,
     refresh_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    skin_cooldowns: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
 }
+
+/// Minimum gap between two skin uploads for the same account.
+const SKIN_UPLOAD_MIN_INTERVAL: Duration = Duration::from_secs(3);
+/// Lockout applied after Mojang answers 403/429 (WAF or rate limit).
+const SKIN_UPLOAD_BLOCKED_COOLDOWN: Duration = Duration::from_secs(90);
 
 impl MicrosoftAuthService {
     pub fn new(paths: DataPaths, accounts: AccountsStore, secrets: SecretStore) -> Self {
@@ -146,6 +152,35 @@ impl MicrosoftAuthService {
             accounts,
             secrets,
             refresh_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            skin_cooldowns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn skin_cooldown_remaining(&self, account_id: &str) -> Option<Duration> {
+        let mut map = self
+            .skin_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        match map.get(account_id) {
+            Some(until) if *until > now => Some(*until - now),
+            Some(_) => {
+                map.remove(account_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn set_skin_cooldown(&self, account_id: &str, duration: Duration) {
+        let mut map = self
+            .skin_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let until = std::time::Instant::now() + duration;
+        let entry = map.entry(account_id.to_string()).or_insert(until);
+        if *entry < until {
+            *entry = until;
         }
     }
 
@@ -161,6 +196,7 @@ impl MicrosoftAuthService {
             accounts,
             secrets,
             refresh_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            skin_cooldowns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -323,7 +359,7 @@ impl MicrosoftAuthService {
             })?;
         let mut interval_secs = code.interval.clamp(1, 60);
 
-        let (mut access_token, mut refresh_token) = loop {
+        let (access_token, refresh_token) = loop {
             if cancelled
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed))
@@ -379,7 +415,7 @@ impl MicrosoftAuthService {
                 continue;
             }
 
-            let body: TokenResponse = match serde_json::from_str(&text) {
+            let mut body: TokenResponse = match serde_json::from_str(&text) {
                 Ok(parsed) => {
                     text.zeroize();
                     parsed
@@ -426,29 +462,31 @@ impl MicrosoftAuthService {
                     }
                     other => {
                         return Err(LauncherErrorPayload::auth_failed(
-                            body.error_description.unwrap_or_else(|| other.to_string()),
+                            body.error_description
+                                .take()
+                                .unwrap_or_else(|| other.to_string()),
                         ));
                     }
                 }
             }
 
-            let access_token = body.access_token.ok_or_else(|| {
-                LauncherErrorPayload::auth_failed(body.error_description.unwrap_or_else(|| {
-                    "Token akses tidak ditemukan dalam respons Microsoft.".to_string()
-                }))
-            })?;
+            let access_token = match body.access_token.take() {
+                Some(tok) => tok,
+                None => {
+                    body.refresh_token.zeroize();
+                    return Err(LauncherErrorPayload::auth_failed(
+                        body.error_description.take().unwrap_or_else(|| {
+                            "Token akses tidak ditemukan dalam respons Microsoft.".to_string()
+                        }),
+                    ));
+                }
+            };
 
-            break (access_token, body.refresh_token);
+            break (access_token, body.refresh_token.take());
         };
 
-        let result = self
-            .exchange_and_save(access_token.clone(), refresh_token.clone(), None)
-            .await;
-        access_token.zeroize();
-        if let Some(ref mut rt) = refresh_token {
-            rt.zeroize();
-        }
-        result
+        self.exchange_and_save(access_token, refresh_token, None)
+            .await
     }
 
     pub async fn refresh_session(
@@ -478,8 +516,9 @@ impl MicrosoftAuthService {
             if let Some(latest) = self.accounts.get(&account.id) {
                 if Self::is_expiry_still_valid(latest.expires_at.as_deref()) {
                     let secret_key = format!("tokens:{}", latest.id);
-                    if let Some(secret_data) = self.secrets.get(&secret_key).await {
+                    if let Some(mut secret_data) = self.secrets.get(&secret_key).await {
                         let parsed = serde_json::from_str::<AccountTokens>(&secret_data);
+                        secret_data.zeroize();
                         if let Ok(tokens) = parsed {
                             let mut hydrated = latest;
                             hydrated.tokens = Some(tokens);
@@ -495,15 +534,20 @@ impl MicrosoftAuthService {
         })?;
 
         let secret_key = format!("tokens:{}", account.id);
-        let stored_secret = self.secrets.get(&secret_key).await;
-        let mut refresh_token = stored_secret
-            .as_deref()
-            .and_then(|data| {
-                serde_json::from_str::<AccountTokens>(data)
-                    .ok()
-                    .map(|t| t.refresh_token.clone())
-                    .filter(|rt| !rt.trim().is_empty())
-            })
+        let mut stored_secret = self.secrets.get(&secret_key).await;
+        let parsed_stored_rt = stored_secret.as_deref().and_then(|data| {
+            serde_json::from_str::<AccountTokens>(data)
+                .ok()
+                .map(|mut t| {
+                    t.access_token.zeroize();
+                    std::mem::take(&mut t.refresh_token)
+                })
+                .filter(|rt| !rt.trim().is_empty())
+        });
+        if let Some(ref mut s) = stored_secret {
+            s.zeroize();
+        }
+        let mut refresh_token = parsed_stored_rt
             .or_else(|| {
                 account
                     .tokens
@@ -517,7 +561,7 @@ impl MicrosoftAuthService {
                 )
             })?;
 
-        let res = self
+        let send_res = self
             .http
             .request(Method::POST, TOKEN_URL)?
             .form(&[
@@ -527,15 +571,29 @@ impl MicrosoftAuthService {
                 ("scope", SCOPE),
             ])
             .send()
-            .await
-            .map_err(|e| {
-                LauncherErrorPayload::network(format!("Gagal menghubungi server Microsoft: {}", e))
-            })?;
+            .await;
+        let res = match send_res {
+            Ok(r) => r,
+            Err(e) => {
+                refresh_token.zeroize();
+                return Err(LauncherErrorPayload::network(format!(
+                    "Gagal menghubungi server Microsoft: {}",
+                    e
+                )));
+            }
+        };
 
         let status = res.status();
-        let mut text = res.text().await.map_err(|e| {
-            LauncherErrorPayload::network(format!("Gagal membaca respons server Microsoft: {}", e))
-        })?;
+        let mut text = match res.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                refresh_token.zeroize();
+                return Err(LauncherErrorPayload::network(format!(
+                    "Gagal membaca respons server Microsoft: {}",
+                    e
+                )));
+            }
+        };
 
         if status.as_u16() == 429 {
             text.zeroize();
@@ -545,7 +603,7 @@ impl MicrosoftAuthService {
             ));
         }
 
-        let token_resp: TokenResponse = match serde_json::from_str(&text) {
+        let mut token_resp: TokenResponse = match serde_json::from_str(&text) {
             Ok(parsed) => {
                 text.zeroize();
                 parsed
@@ -566,17 +624,31 @@ impl MicrosoftAuthService {
             }
         };
 
-        if let Some(err) = token_resp.error {
+        if let Some(err) = token_resp.error.take() {
+            token_resp.access_token.zeroize();
+            token_resp.refresh_token.zeroize();
             refresh_token.zeroize();
-            return Err(LauncherErrorPayload::auth_failed(
-                token_resp.error_description.unwrap_or(err),
-            ));
+            let desc = token_resp.error_description.unwrap_or(err);
+            if status.is_server_error() {
+                return Err(LauncherErrorPayload::network(format!(
+                    "Server Microsoft sedang bermasalah (HTTP {}): {}",
+                    status, desc
+                )));
+            }
+            return Err(LauncherErrorPayload::auth_failed(desc));
         }
 
-        let mut access_token = match token_resp.access_token {
+        let access_token = match token_resp.access_token.take() {
             Some(tok) => tok,
             None => {
+                token_resp.refresh_token.zeroize();
                 refresh_token.zeroize();
+                if status.is_server_error() {
+                    return Err(LauncherErrorPayload::network(format!(
+                        "Server Microsoft sedang bermasalah (HTTP {}).",
+                        status
+                    )));
+                }
                 return Err(LauncherErrorPayload::auth_failed(
                     token_resp
                         .error_description
@@ -587,6 +659,7 @@ impl MicrosoftAuthService {
 
         let next_refresh = token_resp
             .refresh_token
+            .take()
             .filter(|rt| !rt.trim().is_empty())
             .or_else(|| Some(refresh_token.clone()));
         refresh_token.zeroize();
@@ -595,11 +668,8 @@ impl MicrosoftAuthService {
             .accounts
             .get(&account.id)
             .unwrap_or_else(|| account.clone());
-        let result = self
-            .exchange_and_save(access_token.clone(), next_refresh, Some(&latest_account))
-            .await;
-        access_token.zeroize();
-        result
+        self.exchange_and_save(access_token, next_refresh, Some(&latest_account))
+            .await
     }
 
     async fn exchange_and_save(
@@ -624,26 +694,31 @@ impl MicrosoftAuthService {
 
     async fn exchange_and_save_with_urls(
         &self,
-        ms_access_token: String,
-        ms_refresh_token: Option<String>,
+        mut ms_access_token: String,
+        mut ms_refresh_token: Option<String>,
         existing_account: Option<&Account>,
         (xbox_user_url, xsts_url, mc_login_url, mc_profile_url): (&str, &str, &str, &str),
     ) -> Result<Account, LauncherErrorPayload> {
+        let mut rps_ticket = format!("d={}", ms_access_token);
+        ms_access_token.zeroize();
+        let xbox_req_body = serde_json::json!({
+            "Properties": {
+                "AuthMethod": "RPS",
+                "SiteName": "user.auth.xboxlive.com",
+                "RpsTicket": rps_ticket,
+            },
+            "RelyingParty": "http://auth.xboxlive.com",
+            "TokenType": "JWT"
+        });
+        rps_ticket.zeroize();
         let xbox_res = self
             .http
             .request(Method::POST, xbox_user_url)?
-            .json(&serde_json::json!({
-                "Properties": {
-                    "AuthMethod": "RPS",
-                    "SiteName": "user.auth.xboxlive.com",
-                    "RpsTicket": format!("d={}", ms_access_token),
-                },
-                "RelyingParty": "http://auth.xboxlive.com",
-                "TokenType": "JWT"
-            }))
+            .json(&xbox_req_body)
             .send()
             .await
             .map_err(|e| {
+                ms_refresh_token.zeroize();
                 LauncherErrorPayload::network(format!("Gagal menghubungi Xbox Live: {}", e))
             })?;
 
@@ -651,6 +726,18 @@ impl MicrosoftAuthService {
         let mut xbox_text = xbox_res.text().await.unwrap_or_default();
         if !xbox_status.is_success() {
             xbox_text.zeroize();
+            ms_refresh_token.zeroize();
+            if xbox_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(LauncherErrorPayload::rate_limited(
+                    "Terlalu banyak permintaan ke Xbox Live. Coba lagi sebentar.",
+                ));
+            }
+            if xbox_status.is_server_error() {
+                return Err(LauncherErrorPayload::network(format!(
+                    "Server Xbox Live sedang bermasalah (HTTP {}).",
+                    xbox_status
+                )));
+            }
             return Err(LauncherErrorPayload::auth_failed(format!(
                 "Xbox Live menolak token Microsoft (HTTP {}).",
                 xbox_status
@@ -664,6 +751,7 @@ impl MicrosoftAuthService {
             }
             Err(e) => {
                 xbox_text.zeroize();
+                ms_refresh_token.zeroize();
                 return Err(LauncherErrorPayload::auth_failed(format!(
                     "Format respons Xbox Live tidak valid: {}",
                     e
@@ -671,10 +759,16 @@ impl MicrosoftAuthService {
             }
         };
 
-        let first_claim =
-            xbox_data.display_claims.xui.first().ok_or_else(|| {
-                LauncherErrorPayload::auth_failed("Klaim Xbox Live tidak ditemukan.")
-            })?;
+        let first_claim = match xbox_data.display_claims.xui.first() {
+            Some(c) => c,
+            None => {
+                xbox_data.token.zeroize();
+                ms_refresh_token.zeroize();
+                return Err(LauncherErrorPayload::auth_failed(
+                    "Klaim Xbox Live tidak ditemukan.",
+                ));
+            }
+        };
         let uhs = first_claim.uhs.clone();
         let xuid = first_claim.xid.clone();
 
@@ -691,12 +785,34 @@ impl MicrosoftAuthService {
             }))
             .send()
             .await
-            .map_err(|e| LauncherErrorPayload::network(format!("Gagal menghubungi XSTS: {}", e)))?;
+            .map_err(|e| LauncherErrorPayload::network(format!("Gagal menghubungi XSTS: {}", e)));
         xbox_data.token.zeroize();
+        let xsts_res = match xsts_res {
+            Ok(r) => r,
+            Err(e) => {
+                ms_refresh_token.zeroize();
+                return Err(e);
+            }
+        };
 
         let xsts_status = xsts_res.status();
         let mut xsts_text = xsts_res.text().await.unwrap_or_default();
         if !xsts_status.is_success() {
+            if xsts_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                xsts_text.zeroize();
+                ms_refresh_token.zeroize();
+                return Err(LauncherErrorPayload::rate_limited(
+                    "Terlalu banyak permintaan ke XSTS. Coba lagi sebentar.",
+                ));
+            }
+            if xsts_status.is_server_error() {
+                xsts_text.zeroize();
+                ms_refresh_token.zeroize();
+                return Err(LauncherErrorPayload::network(format!(
+                    "Server XSTS sedang bermasalah (HTTP {}).",
+                    xsts_status
+                )));
+            }
             let err_msg = if xsts_text.contains("2148916238") {
                 "Akun Microsoft ini merupakan akun anak di bawah umur yang memerlukan persetujuan orang tua (Xbox Family).".to_string()
             } else if xsts_text.contains("2148916233") {
@@ -710,6 +826,7 @@ impl MicrosoftAuthService {
                 format!("XSTS menolak token Xbox Live (HTTP {}).", xsts_status)
             };
             xsts_text.zeroize();
+            ms_refresh_token.zeroize();
             return Err(LauncherErrorPayload::auth_failed(err_msg));
         }
 
@@ -720,6 +837,7 @@ impl MicrosoftAuthService {
             }
             Err(e) => {
                 xsts_text.zeroize();
+                ms_refresh_token.zeroize();
                 return Err(LauncherErrorPayload::auth_failed(format!(
                     "Format respons XSTS tidak valid: {}",
                     e
@@ -727,39 +845,50 @@ impl MicrosoftAuthService {
             }
         };
 
-        let mc_res = self
+        let mut identity_token = format!("XBL3.0 x={};{}", uhs, xsts_data.token);
+        xsts_data.token.zeroize();
+        let mc_req = self
             .http
             .request(Method::POST, mc_login_url)?
             .json(&serde_json::json!({
-                "identityToken": format!("XBL3.0 x={};{}", uhs, xsts_data.token)
-            }))
-            .send()
-            .await
-            .map_err(|e| {
-                LauncherErrorPayload::network(format!(
-                    "Gagal menghubungi Minecraft Services: {}",
-                    e
-                ))
-            })?;
-        xsts_data.token.zeroize();
+                "identityToken": identity_token
+            }));
+        identity_token.zeroize();
+        let mc_res = mc_req.send().await.map_err(|e| {
+            ms_refresh_token.zeroize();
+            LauncherErrorPayload::network(format!("Gagal menghubungi Minecraft Services: {}", e))
+        })?;
 
         let mc_status = mc_res.status();
         let mut mc_text = mc_res.text().await.unwrap_or_default();
         if !mc_status.is_success() {
             mc_text.zeroize();
+            ms_refresh_token.zeroize();
+            if mc_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(LauncherErrorPayload::rate_limited(
+                    "Terlalu banyak permintaan ke Minecraft Services. Coba lagi sebentar.",
+                ));
+            }
+            if mc_status.is_server_error() {
+                return Err(LauncherErrorPayload::network(format!(
+                    "Server Minecraft Services sedang bermasalah (HTTP {}).",
+                    mc_status
+                )));
+            }
             return Err(LauncherErrorPayload::auth_failed(format!(
                 "Minecraft Services menolak login (HTTP {}).",
                 mc_status
             )));
         }
 
-        let mc_data: MinecraftLoginResponse = match serde_json::from_str(&mc_text) {
+        let mut mc_data: MinecraftLoginResponse = match serde_json::from_str(&mc_text) {
             Ok(data) => {
                 mc_text.zeroize();
                 data
             }
             Err(e) => {
                 mc_text.zeroize();
+                ms_refresh_token.zeroize();
                 return Err(LauncherErrorPayload::auth_failed(format!(
                     "Format respons Minecraft Services tidak valid: {}",
                     e
@@ -767,23 +896,46 @@ impl MicrosoftAuthService {
             }
         };
 
+        let mut bearer_header = format!("Bearer {}", mc_data.access_token);
         let profile_res = self
             .http
             .request(Method::GET, mc_profile_url)?
-            .header("Authorization", format!("Bearer {}", mc_data.access_token))
+            .header("Authorization", &bearer_header)
             .send()
             .await
             .map_err(|e| {
                 LauncherErrorPayload::network(format!("Gagal mengambil profil Minecraft: {}", e))
-            })?;
+            });
+        bearer_header.zeroize();
+        let profile_res = match profile_res {
+            Ok(r) => r,
+            Err(e) => {
+                mc_data.access_token.zeroize();
+                ms_refresh_token.zeroize();
+                return Err(e);
+            }
+        };
 
         let status = profile_res.status();
         let profile_text = profile_res.text().await.unwrap_or_default();
         if !status.is_success() {
+            mc_data.access_token.zeroize();
+            ms_refresh_token.zeroize();
             if status.as_u16() == 404 {
                 return Err(LauncherErrorPayload::auth_failed(
                     "Akun Microsoft ini belum memiliki lisensi atau profil Minecraft Java Edition resmi.",
                 ));
+            }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(LauncherErrorPayload::rate_limited(
+                    "Terlalu banyak permintaan ke Minecraft profile API. Coba lagi sebentar.",
+                ));
+            }
+            if status.is_server_error() {
+                return Err(LauncherErrorPayload::network(format!(
+                    "Server profil Minecraft sedang bermasalah (HTTP {}).",
+                    status
+                )));
             }
             return Err(LauncherErrorPayload::auth_failed(format!(
                 "Gagal mengambil profil Minecraft (HTTP {}).",
@@ -791,15 +943,26 @@ impl MicrosoftAuthService {
             )));
         }
 
-        let profile_data: MinecraftProfileResponse =
-            serde_json::from_str(&profile_text).map_err(|e| {
-                LauncherErrorPayload::auth_failed(format!(
+        let profile_data: MinecraftProfileResponse = match serde_json::from_str(&profile_text) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                mc_data.access_token.zeroize();
+                ms_refresh_token.zeroize();
+                return Err(LauncherErrorPayload::auth_failed(format!(
                     "Akun Minecraft tidak ditemukan atau belum memiliki lisensi Java Edition: {}",
                     e
-                ))
-            })?;
+                )));
+            }
+        };
 
-        let formatted_uuid = format_uuid(&profile_data.id)?;
+        let formatted_uuid = match format_uuid(&profile_data.id) {
+            Ok(u) => u,
+            Err(e) => {
+                mc_data.access_token.zeroize();
+                ms_refresh_token.zeroize();
+                return Err(e);
+            }
+        };
         let dedup_existing = if existing_account.is_some() {
             None
         } else {
@@ -815,24 +978,26 @@ impl MicrosoftAuthService {
         let created_at = matched_account
             .map(|a| a.created_at.clone())
             .unwrap_or_else(|| Utc::now().to_rfc3339());
-        let expires_at = Utc::now() + chrono::Duration::seconds(mc_data.expires_in as i64);
+        let clamped_expires_secs = mc_data.expires_in.min(365 * 86_400) as i64;
+        let expires_at = Utc::now() + chrono::Duration::seconds(clamped_expires_secs);
 
-        let mut refresh_token_val = ms_refresh_token.unwrap_or_default();
+        let mut refresh_token_val = ms_refresh_token.take().unwrap_or_default();
 
         let secret_key = format!("tokens:{}", account_id);
         let tokens = AccountTokens {
-            access_token: mc_data.access_token.clone(),
+            access_token: std::mem::take(&mut mc_data.access_token),
             refresh_token: refresh_token_val.clone(),
         };
         let mut secret_payload = serde_json::to_string(&tokens).unwrap_or_default();
         let save_secret_res = self.secrets.set(&secret_key, &secret_payload).await;
         secret_payload.zeroize();
-        save_secret_res.map_err(|e| {
-            LauncherErrorPayload::auth_failed(format!(
+        if let Err(e) = save_secret_res {
+            refresh_token_val.zeroize();
+            return Err(LauncherErrorPayload::auth_failed(format!(
                 "Gagal menyimpan token ke SecretStore terenkripsi: {}",
                 e.message
-            ))
-        })?;
+            )));
+        }
 
         let active_skin = profile_data
             .skins
@@ -878,56 +1043,10 @@ impl MicrosoftAuthService {
             .collect();
 
         if launcher_security::validate_instance_id(&account_id).is_ok() {
-            let skins_dir = self.paths.root.join("skins");
-            if launcher_security::ensure_dir_within(&self.paths.root, &skins_dir, true).is_ok() {
-                if let Some(ref url) = skin_url {
-                    if let Ok(target_skin) =
-                        launcher_security::safe_subpath(&skins_dir, &format!("{}.png", account_id))
-                    {
-                        if launcher_security::ensure_descendants_no_symlink(
-                            &skins_dir,
-                            &target_skin,
-                        )
-                        .is_ok()
-                        {
-                            if let Ok(res) = self.http.get(url).await {
-                                if res.status().is_success() {
-                                    if let Ok(bytes) = res.bytes().await {
-                                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                                            let _ = std::fs::write(&target_skin, bytes);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Ok(target_cape) =
-                    launcher_security::safe_subpath(&skins_dir, &format!("{}_cape.png", account_id))
-                {
-                    if let Some(ref url) = cape_url {
-                        if launcher_security::ensure_descendants_no_symlink(
-                            &skins_dir,
-                            &target_cape,
-                        )
-                        .is_ok()
-                        {
-                            if let Ok(res) = self.http.get(url).await {
-                                if res.status().is_success() {
-                                    if let Ok(bytes) = res.bytes().await {
-                                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                                            let _ = std::fs::write(&target_cape, bytes);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let _ =
-                            launcher_security::safe_remove_file_within(&skins_dir, &target_cape);
-                    }
-                }
-            }
+            self.cache_mojang_asset(&account_id, ".png", skin_url.as_deref())
+                .await;
+            self.cache_mojang_asset(&account_id, "_cape.png", cape_url.as_deref())
+                .await;
         }
 
         refresh_token_val.zeroize();
@@ -949,7 +1068,12 @@ impl MicrosoftAuthService {
 
         let mut account_for_disk = account.clone();
         account_for_disk.tokens = None;
-        self.accounts.save_account(account_for_disk)?;
+        let accounts_store = self.accounts.clone();
+        tokio::task::spawn_blocking(move || accounts_store.save_account(account_for_disk))
+            .await
+            .map_err(|e| {
+                LauncherErrorPayload::internal(format!("Gagal menyimpan akun Microsoft: {}", e))
+            })??;
 
         Ok(account)
     }
@@ -958,6 +1082,22 @@ impl MicrosoftAuthService {
         let secret_key = format!("tokens:{}", account_id);
         let _ = self.secrets.delete(&secret_key).await;
         let _ = self.accounts.remove(account_id);
+        if let Ok(mut locks) = self.refresh_locks.lock() {
+            locks.remove(account_id);
+        }
+        if let Ok(mut cooldowns) = self.skin_cooldowns.lock() {
+            cooldowns.remove(account_id);
+        }
+        if launcher_security::validate_instance_id(account_id).is_ok() {
+            let skins_dir = self.paths.root.join("skins");
+            for suffix in [".png", "_cape.png"] {
+                if let Ok(path) =
+                    launcher_security::safe_subpath(&skins_dir, &format!("{account_id}{suffix}"))
+                {
+                    let _ = launcher_security::safe_remove_file_within(&skins_dir, &path);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -971,28 +1111,37 @@ impl MicrosoftAuthService {
             .ok_or_else(|| LauncherErrorPayload::not_found("Akun tidak ditemukan."))?;
 
         let secret_key = format!("tokens:{}", account.id);
-        let secret_data = self.secrets.get(&secret_key).await.ok_or_else(|| {
+        let mut secret_data = self.secrets.get(&secret_key).await.ok_or_else(|| {
             LauncherErrorPayload::auth_failed(
                 "Token autentikasi tidak ditemukan. Silakan login ulang.",
             )
         })?;
 
-        let tokens = serde_json::from_str::<AccountTokens>(&secret_data).map_err(|e| {
+        let parsed_tokens = serde_json::from_str::<AccountTokens>(&secret_data);
+        secret_data.zeroize();
+        let mut tokens = parsed_tokens.map_err(|e| {
             LauncherErrorPayload::auth_failed(format!("Gagal membaca token: {}", e))
         })?;
 
         let needs_refresh = !Self::is_expiry_still_valid(account.expires_at.as_deref());
 
         let access_token = if needs_refresh {
+            tokens.access_token.zeroize();
+            tokens.refresh_token.zeroize();
             let refreshed = self.refresh_session(&account).await?;
             account = refreshed;
             account
                 .tokens
                 .as_ref()
                 .map(|t| t.access_token.clone())
-                .unwrap_or_else(|| tokens.access_token.clone())
+                .ok_or_else(|| {
+                    LauncherErrorPayload::auth_failed(
+                        "Token akses tidak tersedia setelah pembaruan sesi.",
+                    )
+                })?
         } else {
-            tokens.access_token.clone()
+            tokens.refresh_token.zeroize();
+            std::mem::take(&mut tokens.access_token)
         };
 
         Ok((account, access_token))
@@ -1016,51 +1165,111 @@ impl MicrosoftAuthService {
         Ok(next_tok)
     }
 
+    fn upgrade_http_url(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("http://") {
+            let host = rest.split(['/', ':', '?']).next().unwrap_or("");
+            if host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost") {
+                return trimmed.to_string();
+            }
+            format!("https://{}", rest)
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn map_mojang_http_error(
+        status: reqwest::StatusCode,
+        context: &str,
+        detail: Option<&str>,
+    ) -> LauncherErrorPayload {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return LauncherErrorPayload::rate_limited(format!(
+                "Terlalu banyak permintaan ke {context} (HTTP 429). Coba lagi sebentar."
+            ));
+        }
+        if status.is_server_error() {
+            return LauncherErrorPayload::network(format!(
+                "Server {context} sedang bermasalah (HTTP {}).",
+                status
+            ));
+        }
+        if let Some(msg) = detail {
+            LauncherErrorPayload::auth_failed(msg.to_string())
+        } else {
+            LauncherErrorPayload::auth_failed(format!(
+                "{context} menolak permintaan (HTTP {}).",
+                status
+            ))
+        }
+    }
+
     pub async fn sync_profile(&self, account_id: &str) -> Result<Account, LauncherErrorPayload> {
         let (mut account, mut access_token) =
             self.load_account_with_fresh_token(account_id).await?;
 
-        let profile_url = "https://api.minecraftservices.com/minecraft/profile";
-        let mut resp = self
+        let mut bearer = format!("Bearer {}", access_token);
+        let req = self
             .http
-            .request(Method::GET, profile_url)?
-            .header("Authorization", format!("Bearer {}", access_token))
-            .send()
-            .await
-            .map_err(|e| {
-                LauncherErrorPayload::network(format!(
-                    "Gagal menghubungi Minecraft profile API: {}",
-                    e
-                ))
-            })?;
+            .request(Method::GET, MINECRAFT_PROFILE_URL)?
+            .header("Authorization", &bearer);
+        bearer.zeroize();
+        let resp_res = req.send().await.map_err(|e| {
+            LauncherErrorPayload::network(format!("Gagal menghubungi Minecraft profile API: {}", e))
+        });
+        let mut resp = match resp_res {
+            Ok(r) => r,
+            Err(e) => {
+                access_token.zeroize();
+                return Err(e);
+            }
+        };
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            access_token.zeroize();
             access_token = self.refresh_bearer_for_retry(&mut account).await?;
-            resp = self
+            let mut retry_bearer = format!("Bearer {}", access_token);
+            let retry_req = self
                 .http
-                .request(Method::GET, profile_url)?
-                .header("Authorization", format!("Bearer {}", access_token))
-                .send()
-                .await
-                .map_err(|e| {
-                    LauncherErrorPayload::network(format!(
+                .request(Method::GET, MINECRAFT_PROFILE_URL)?
+                .header("Authorization", &retry_bearer);
+            retry_bearer.zeroize();
+            resp = match retry_req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    access_token.zeroize();
+                    return Err(LauncherErrorPayload::network(format!(
                         "Gagal menghubungi Minecraft profile API: {}",
                         e
-                    ))
-                })?;
+                    )));
+                }
+            };
         }
+        access_token.zeroize();
 
         if !resp.status().is_success() {
-            return Err(LauncherErrorPayload::auth_failed(format!(
-                "Minecraft profile API menolak request: status {}",
-                resp.status()
-            )));
+            return Err(Self::map_mojang_http_error(
+                resp.status(),
+                "Minecraft profile API",
+                None,
+            ));
         }
 
         let profile_data: MinecraftProfileResponse = resp.json().await.map_err(|e| {
             LauncherErrorPayload::auth_failed(format!("Format profil Minecraft tidak valid: {}", e))
         })?;
 
+        self.apply_minecraft_profile_to_account(&mut account, profile_data)
+            .await?;
+
+        Ok(account)
+    }
+
+    async fn apply_minecraft_profile_to_account(
+        &self,
+        account: &mut Account,
+        profile_data: MinecraftProfileResponse,
+    ) -> Result<(), LauncherErrorPayload> {
         let active_skin = profile_data
             .skins
             .iter()
@@ -1105,57 +1314,10 @@ impl MicrosoftAuthService {
             .collect();
 
         if launcher_security::validate_instance_id(&account.id).is_ok() {
-            let skins_dir = self.paths.root.join("skins");
-            if launcher_security::ensure_dir_within(&self.paths.root, &skins_dir, true).is_ok() {
-                if let Some(url_str) = skin_url.as_deref() {
-                    if let Ok(target_skin) =
-                        launcher_security::safe_subpath(&skins_dir, &format!("{}.png", account.id))
-                    {
-                        if launcher_security::ensure_descendants_no_symlink(
-                            &skins_dir,
-                            &target_skin,
-                        )
-                        .is_ok()
-                        {
-                            if let Ok(res) = self.http.get(url_str).await {
-                                if res.status().is_success() {
-                                    if let Ok(bytes) = res.bytes().await {
-                                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                                            let _ = std::fs::write(&target_skin, bytes);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Ok(target_cape) =
-                    launcher_security::safe_subpath(&skins_dir, &format!("{}_cape.png", account.id))
-                {
-                    if let Some(url_str) = cape_url.as_deref() {
-                        if launcher_security::ensure_descendants_no_symlink(
-                            &skins_dir,
-                            &target_cape,
-                        )
-                        .is_ok()
-                        {
-                            if let Ok(res) = self.http.get(url_str).await {
-                                if res.status().is_success() {
-                                    if let Ok(bytes) = res.bytes().await {
-                                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                                            let _ = std::fs::write(&target_cape, bytes);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let _ =
-                            launcher_security::safe_remove_file_within(&skins_dir, &target_cape);
-                    }
-                }
-            }
+            self.cache_mojang_asset(&account.id, ".png", skin_url.as_deref())
+                .await;
+            self.cache_mojang_asset(&account.id, "_cape.png", cape_url.as_deref())
+                .await;
         }
 
         account.username = profile_data.name;
@@ -1167,9 +1329,217 @@ impl MicrosoftAuthService {
 
         let mut account_for_disk = account.clone();
         account_for_disk.tokens = None;
-        self.accounts.save_account(account_for_disk)?;
+        let accounts_store = self.accounts.clone();
+        tokio::task::spawn_blocking(move || accounts_store.save_account(account_for_disk))
+            .await
+            .map_err(|e| {
+                LauncherErrorPayload::internal(format!("Gagal menyimpan akun Microsoft: {}", e))
+            })??;
+        Ok(())
+    }
 
-        Ok(account)
+    fn build_skin_upload_multipart_body(
+        variant: &str,
+        png_bytes: &[u8],
+        boundary: &str,
+    ) -> Vec<u8> {
+        let mut body = Vec::with_capacity(png_bytes.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"variant\"\r\n\r\n{variant}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"skin.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(png_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    fn format_mojang_skin_error(status: reqwest::StatusCode, raw_body: &str) -> String {
+        let trimmed = raw_body.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let looks_like_html = trimmed.starts_with('<')
+            || lower.contains("<!doctype")
+            || lower.contains("<html")
+            || lower.contains("<body");
+
+        if status == reqwest::StatusCode::FORBIDDEN && lower.contains("request is blocked") {
+            return "Permintaan diblokir sementara oleh firewall keamanan Mojang (403 Forbidden). Tunggu beberapa menit, hindari klik terlalu cepat, dan matikan VPN/proxy bila aktif.".to_string();
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return "Terlalu banyak permintaan pembaruan skin ke server Mojang (429 Too Many Requests). Tunggu sebentar lalu coba lagi.".to_string();
+        }
+        if looks_like_html || trimmed.is_empty() {
+            return format!(
+                "Gagal memperbarui skin di server Mojang (status {}). Silakan coba lagi beberapa saat.",
+                status
+            );
+        }
+        if trimmed.len() > 240 {
+            let preview: String = trimmed.chars().take(240).collect();
+            format!(
+                "Gagal memperbarui skin di server Mojang (status {}): {}...",
+                status, preview
+            )
+        } else {
+            format!(
+                "Gagal memperbarui skin di server Mojang (status {}): {}",
+                status, trimmed
+            )
+        }
+    }
+
+    pub async fn upload_skin(
+        &self,
+        account_id: &str,
+        variant: &str,
+        skin: MicrosoftSkinSource<'_>,
+    ) -> Result<Account, LauncherErrorPayload> {
+        let norm_variant = match variant.trim().to_ascii_lowercase().as_str() {
+            "slim" | "alex" => "slim",
+            "classic" | "steve" => "classic",
+            _ => {
+                return Err(LauncherErrorPayload::invalid_input(
+                    "Varian model lengan harus 'classic' atau 'slim'.",
+                ));
+            }
+        };
+
+        if let Some(remaining) = self.skin_cooldown_remaining(account_id) {
+            return Err(LauncherErrorPayload::rate_limited(format!(
+                "Tunggu {} detik sebelum mengubah skin lagi agar tidak diblokir server Mojang.",
+                remaining.as_secs() + 1
+            )));
+        }
+
+        const MAX_PNG_BYTES: usize = 2 * 1024 * 1024;
+        let resolved_png_bytes: Vec<u8> = match skin {
+            MicrosoftSkinSource::PngBytes(bytes) => {
+                if bytes.is_empty()
+                    || bytes.len() > MAX_PNG_BYTES
+                    || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                {
+                    return Err(LauncherErrorPayload::invalid_input(
+                        "File skin harus berupa gambar PNG yang valid (maksimal 2 MB).",
+                    ));
+                }
+                bytes.to_vec()
+            }
+            MicrosoftSkinSource::Url(url) => {
+                let upgraded_url = Self::upgrade_http_url(url);
+                let res = self.http.get(&upgraded_url).await.map_err(|e| {
+                    LauncherErrorPayload::network(format!(
+                        "Gagal mengunduh gambar skin sebelum diunggah ke Mojang: {}",
+                        e
+                    ))
+                })?;
+                if !res.status().is_success() {
+                    return Err(LauncherErrorPayload::network(format!(
+                        "Gagal mengunduh gambar skin (status {}) sebelum diunggah ke Mojang.",
+                        res.status()
+                    )));
+                }
+                if res
+                    .content_length()
+                    .is_some_and(|len| len > MAX_PNG_BYTES as u64)
+                {
+                    return Err(LauncherErrorPayload::invalid_input(
+                        "Ukuran gambar skin melebihi batas 2 MB.",
+                    ));
+                }
+                let downloaded = res.bytes().await.map_err(|e| {
+                    LauncherErrorPayload::network(format!("Gagal membaca data gambar skin: {}", e))
+                })?;
+                if downloaded.is_empty()
+                    || downloaded.len() > MAX_PNG_BYTES
+                    || !downloaded.starts_with(b"\x89PNG\r\n\x1a\n")
+                {
+                    return Err(LauncherErrorPayload::invalid_input(
+                        "URL skin tidak mengembalikan berkas PNG yang valid.",
+                    ));
+                }
+                downloaded.to_vec()
+            }
+        };
+
+        let (mut account, mut access_token) =
+            self.load_account_with_fresh_token(account_id).await?;
+
+        self.set_skin_cooldown(account_id, SKIN_UPLOAD_MIN_INTERVAL);
+
+        let send_request = |bearer: &str| -> Result<reqwest::RequestBuilder, LauncherErrorPayload> {
+            let boundary = format!("----MSELauncherSkin{}", uuid::Uuid::new_v4().simple());
+            let body = Self::build_skin_upload_multipart_body(
+                norm_variant,
+                &resolved_png_bytes,
+                &boundary,
+            );
+            let mut auth_header = format!("Bearer {}", bearer);
+            let req = self
+                .http
+                .request(Method::POST, MINECRAFT_SKINS_URL)?
+                .header("Authorization", &auth_header)
+                .header("Accept", "application/json")
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body);
+            auth_header.zeroize();
+            Ok(req)
+        };
+
+        let mut resp = match send_request(&access_token)?.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                access_token.zeroize();
+                return Err(LauncherErrorPayload::network(format!(
+                    "Gagal menghubungi Mojang skin API: {}",
+                    e
+                )));
+            }
+        };
+
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            access_token.zeroize();
+            access_token = self.refresh_bearer_for_retry(&mut account).await?;
+            resp = match send_request(&access_token)?.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    access_token.zeroize();
+                    return Err(LauncherErrorPayload::network(format!(
+                        "Gagal menghubungi Mojang skin API: {}",
+                        e
+                    )));
+                }
+            };
+        }
+        access_token.zeroize();
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                self.set_skin_cooldown(account_id, SKIN_UPLOAD_BLOCKED_COOLDOWN);
+            }
+            let msg = Self::format_mojang_skin_error(status, &detail);
+            return Err(Self::map_mojang_http_error(
+                status,
+                "Mojang skin API",
+                Some(&msg),
+            ));
+        }
+
+        let text = resp.text().await.unwrap_or_default();
+        if let Ok(profile_data) = serde_json::from_str::<MinecraftProfileResponse>(&text) {
+            self.apply_minecraft_profile_to_account(&mut account, profile_data)
+                .await?;
+            Ok(account)
+        } else {
+            self.sync_profile(&account.id).await
+        }
     }
 
     pub async fn set_active_cape(
@@ -1189,42 +1559,60 @@ impl MicrosoftAuthService {
         let api_url = "https://api.minecraftservices.com/minecraft/profile/capes/active";
         if let Some(cid) = cape_id {
             let req_body = serde_json::json!({ "capeId": cid });
-            let mut resp = self
+            let mut auth_header = format!("Bearer {}", access_token);
+            let req = self
                 .http
                 .request(Method::PUT, api_url)?
-                .header("Authorization", format!("Bearer {}", access_token))
-                .json(&req_body)
-                .send()
-                .await
-                .map_err(|e| {
-                    LauncherErrorPayload::network(format!(
+                .header("Authorization", &auth_header)
+                .json(&req_body);
+            auth_header.zeroize();
+            let mut resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    access_token.zeroize();
+                    return Err(LauncherErrorPayload::network(format!(
                         "Gagal menghubungi Mojang cape API: {}",
                         e
-                    ))
-                })?;
+                    )));
+                }
+            };
 
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                access_token.zeroize();
                 access_token = self.refresh_bearer_for_retry(&mut account).await?;
-                resp = self
+                let mut retry_header = format!("Bearer {}", access_token);
+                let retry_req = self
                     .http
                     .request(Method::PUT, api_url)?
-                    .header("Authorization", format!("Bearer {}", access_token))
-                    .json(&req_body)
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        LauncherErrorPayload::network(format!(
+                    .header("Authorization", &retry_header)
+                    .json(&req_body);
+                retry_header.zeroize();
+                resp = match retry_req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        access_token.zeroize();
+                        return Err(LauncherErrorPayload::network(format!(
                             "Gagal menghubungi Mojang cape API: {}",
                             e
-                        ))
-                    })?;
+                        )));
+                    }
+                };
             }
+            access_token.zeroize();
 
             if !resp.status().is_success() {
-                return Err(LauncherErrorPayload::auth_failed(format!(
-                    "Gagal mengaktifkan jubah di server Mojang: status {}",
-                    resp.status()
-                )));
+                return Err(Self::map_mojang_http_error(
+                    resp.status(),
+                    "Mojang cape API",
+                    None,
+                ));
+            }
+
+            let text = resp.text().await.unwrap_or_default();
+            if let Ok(profile_data) = serde_json::from_str::<MinecraftProfileResponse>(&text) {
+                self.apply_minecraft_profile_to_account(&mut account, profile_data)
+                    .await?;
+                return Ok(account);
             }
 
             let mut matching_url: Option<String> = None;
@@ -1245,67 +1633,66 @@ impl MicrosoftAuthService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let normalized_url = if let Some(rest) = url.strip_prefix("http://") {
-                    format!("https://{}", rest)
-                } else {
-                    url.to_string()
-                };
-                if launcher_security::ensure_descendants_no_symlink(&skins_dir, &target_cape)
-                    .is_ok()
-                {
-                    let mut cached = false;
-                    if let Ok(res) = self.http.get(&normalized_url).await {
-                        if res.status().is_success() {
-                            if let Ok(bytes) = res.bytes().await {
-                                if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                                    cached = std::fs::write(&target_cape, bytes).is_ok();
-                                }
-                            }
-                        }
-                    }
-                    if !cached && std::fs::symlink_metadata(&target_cape).is_ok() {
-                        let _ =
-                            launcher_security::safe_remove_file_within(&skins_dir, &target_cape);
-                    }
-                }
-            } else if std::fs::symlink_metadata(&target_cape).is_ok() {
-                let _ = launcher_security::safe_remove_file_within(&skins_dir, &target_cape);
+                let normalized_url = Self::upgrade_http_url(url);
+                self.cache_mojang_asset(&account.id, "_cape.png", Some(&normalized_url))
+                    .await;
+            } else {
+                self.cache_mojang_asset(&account.id, "_cape.png", None)
+                    .await;
             }
         } else {
-            let mut resp = self
+            let mut auth_header = format!("Bearer {}", access_token);
+            let req = self
                 .http
                 .request(Method::DELETE, api_url)?
-                .header("Authorization", format!("Bearer {}", access_token))
-                .send()
-                .await
-                .map_err(|e| {
-                    LauncherErrorPayload::network(format!(
+                .header("Authorization", &auth_header);
+            auth_header.zeroize();
+            let mut resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    access_token.zeroize();
+                    return Err(LauncherErrorPayload::network(format!(
                         "Gagal menghubungi Mojang cape API: {}",
                         e
-                    ))
-                })?;
+                    )));
+                }
+            };
 
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                access_token.zeroize();
                 access_token = self.refresh_bearer_for_retry(&mut account).await?;
-                resp = self
+                let mut retry_header = format!("Bearer {}", access_token);
+                let retry_req = self
                     .http
                     .request(Method::DELETE, api_url)?
-                    .header("Authorization", format!("Bearer {}", access_token))
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        LauncherErrorPayload::network(format!(
+                    .header("Authorization", &retry_header);
+                retry_header.zeroize();
+                resp = match retry_req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        access_token.zeroize();
+                        return Err(LauncherErrorPayload::network(format!(
                             "Gagal menghubungi Mojang cape API: {}",
                             e
-                        ))
-                    })?;
+                        )));
+                    }
+                };
             }
+            access_token.zeroize();
 
             if !resp.status().is_success() {
-                return Err(LauncherErrorPayload::auth_failed(format!(
-                    "Gagal menonaktifkan jubah di server Mojang: status {}",
-                    resp.status()
-                )));
+                return Err(Self::map_mojang_http_error(
+                    resp.status(),
+                    "Mojang cape API",
+                    None,
+                ));
+            }
+
+            let text = resp.text().await.unwrap_or_default();
+            if let Ok(profile_data) = serde_json::from_str::<MinecraftProfileResponse>(&text) {
+                self.apply_minecraft_profile_to_account(&mut account, profile_data)
+                    .await?;
+                return Ok(account);
             }
 
             for c in &mut account.capes {
@@ -1318,9 +1705,79 @@ impl MicrosoftAuthService {
 
         let mut account_for_disk = account.clone();
         account_for_disk.tokens = None;
-        self.accounts.save_account(account_for_disk)?;
+        let accounts_store = self.accounts.clone();
+        tokio::task::spawn_blocking(move || accounts_store.save_account(account_for_disk))
+            .await
+            .map_err(|e| {
+                LauncherErrorPayload::internal(format!("Gagal menyimpan akun: {}", e))
+            })??;
 
         Ok(account)
+    }
+
+    async fn cache_mojang_asset(&self, account_id: &str, suffix: &str, url_opt: Option<&str>) {
+        const MAX_TEXTURE_BYTES: usize = 2 * 1024 * 1024;
+
+        let skins_dir = self.paths.root.join("skins");
+        let file_name = format!("{account_id}{suffix}");
+        let Ok(target_path) = launcher_security::safe_subpath(&skins_dir, &file_name) else {
+            return;
+        };
+
+        let downloaded_bytes: Option<Vec<u8>> = if let Some(url) = url_opt {
+            if let Ok(res) = self.http.get(url).await {
+                if res.status().is_success()
+                    && res
+                        .content_length()
+                        .is_none_or(|len| len <= MAX_TEXTURE_BYTES as u64)
+                {
+                    if let Ok(bytes) = res.bytes().await {
+                        if bytes.len() <= MAX_TEXTURE_BYTES
+                            && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                        {
+                            Some(bytes.to_vec())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let root = self.paths.root.clone();
+        let should_remove = url_opt.is_none() || downloaded_bytes.is_none();
+        let _ = tokio::task::spawn_blocking(move || {
+            if launcher_security::ensure_dir_within(&root, &skins_dir, true).is_err() {
+                return;
+            }
+            if launcher_security::ensure_descendants_no_symlink(&skins_dir, &target_path).is_err() {
+                return;
+            }
+            if let Some(bytes) = downloaded_bytes {
+                let tmp = skins_dir.join(format!(".asset.tmp-{}", uuid::Uuid::new_v4().simple()));
+                if let Ok(mut file) = launcher_security::safe_create_new_file(&tmp, false) {
+                    use std::io::Write;
+                    if file.write_all(&bytes).is_ok() {
+                        drop(file);
+                        let _ = std::fs::rename(&tmp, &target_path);
+                    } else {
+                        drop(file);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            } else if should_remove && std::fs::symlink_metadata(&target_path).is_ok() {
+                let _ = launcher_security::safe_remove_file_within(&skins_dir, &target_path);
+            }
+        })
+        .await;
     }
 }
 
@@ -1502,5 +1959,176 @@ mod tests {
             .await
             .expect_err("Cancelled login must return Cancelled immediately");
         assert_eq!(err.code, launcher_types::ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn test_build_skin_upload_multipart_body() {
+        let png = b"\x89PNG\r\n\x1a\nPNGDATA";
+        let body = MicrosoftAuthService::build_skin_upload_multipart_body("slim", png, "BOUND123");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains(
+            "--BOUND123\r\nContent-Disposition: form-data; name=\"variant\"\r\n\r\nslim\r\n"
+        ));
+        assert!(text
+            .contains("name=\"file\"; filename=\"skin.png\"\r\nContent-Type: image/png\r\n\r\n"));
+        assert!(body.windows(png.len()).any(|w| w == png));
+        assert!(text.ends_with("--BOUND123--\r\n"));
+    }
+
+    #[test]
+    fn test_skin_cooldown_blocks_until_expiry_and_keeps_longest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(tmp.path());
+        let accounts = AccountsStore::new(paths.clone());
+        let secrets = SecretStore::new(paths.secrets_file.clone());
+        let service = MicrosoftAuthService::new_loopback_test(paths, accounts, secrets);
+
+        assert!(service.skin_cooldown_remaining("acc").is_none());
+        service.set_skin_cooldown("acc", Duration::from_secs(90));
+        service.set_skin_cooldown("acc", Duration::from_secs(8));
+        let remaining = service.skin_cooldown_remaining("acc").unwrap();
+        assert!(remaining > Duration::from_secs(60));
+        assert!(service.skin_cooldown_remaining("other").is_none());
+    }
+
+    #[test]
+    fn test_format_mojang_skin_error_strips_waf_html() {
+        let html = "<!DOCTYPE html><html><head><title>Service unavailable</title></head><body><h2>The request is blocked.</h2></body></html>";
+        let msg =
+            MicrosoftAuthService::format_mojang_skin_error(reqwest::StatusCode::FORBIDDEN, html);
+        assert!(!msg.contains("<html"));
+        assert!(!msg.contains("<!DOCTYPE"));
+        assert!(msg.contains("403 Forbidden"));
+    }
+
+    #[test]
+    fn test_upgrade_http_url_and_mojang_error_mapping() {
+        assert_eq!(
+            MicrosoftAuthService::upgrade_http_url("http://textures.minecraft.net/texture/abc"),
+            "https://textures.minecraft.net/texture/abc"
+        );
+        assert_eq!(
+            MicrosoftAuthService::upgrade_http_url("http://127.0.0.1:8080/skin.png"),
+            "http://127.0.0.1:8080/skin.png"
+        );
+        assert_eq!(
+            MicrosoftAuthService::map_mojang_http_error(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                "Mojang skin API",
+                Some("rate limited")
+            )
+            .code,
+            launcher_types::ErrorCode::RateLimited
+        );
+        assert_eq!(
+            MicrosoftAuthService::map_mojang_http_error(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "Mojang profile API",
+                None
+            )
+            .code,
+            launcher_types::ErrorCode::Network
+        );
+        assert_eq!(
+            MicrosoftAuthService::map_mojang_http_error(
+                reqwest::StatusCode::FORBIDDEN,
+                "Mojang skin API",
+                Some("blocked")
+            )
+            .code,
+            launcher_types::ErrorCode::AuthFailed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_exchange_and_save_maps_5xx_to_network_and_429_to_rate_limited() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let handle = std::thread::spawn(move || {
+            for i in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.contains("/__shutdown") {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        break;
+                    }
+                    let resp = if i == 0 {
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                    } else {
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                    };
+                    let _ = stream.write_all(resp);
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(tmp.path());
+        let accounts = AccountsStore::new(paths.clone());
+        let secrets = SecretStore::new(paths.secrets_file.clone());
+        let service = MicrosoftAuthService::new_loopback_test(paths, accounts, secrets);
+
+        let err_503 = service
+            .exchange_and_save_with_urls(
+                "ms-access".to_string(),
+                Some("ms-refresh".to_string()),
+                None,
+                (
+                    &format!("{}/xbox", base),
+                    &format!("{}/xsts", base),
+                    &format!("{}/mc-login", base),
+                    &format!("{}/mc-profile", base),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_503.code, launcher_types::ErrorCode::Network);
+
+        let err_429 = service
+            .exchange_and_save_with_urls(
+                "ms-access".to_string(),
+                Some("ms-refresh".to_string()),
+                None,
+                (
+                    &format!("{}/xbox", base),
+                    &format!("{}/xsts", base),
+                    &format!("{}/mc-login", base),
+                    &format!("{}/mc-profile", base),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_429.code, launcher_types::ErrorCode::RateLimited);
+
+        let _ = HttpClient::new_loopback_test()
+            .get(&format!("{}/__shutdown", base))
+            .await;
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn test_sign_out_cleans_cached_skins_and_cooldowns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(tmp.path());
+        let accounts = AccountsStore::new(paths.clone());
+        let secrets = SecretStore::new(paths.secrets_file.clone());
+        let service = MicrosoftAuthService::new_loopback_test(paths.clone(), accounts, secrets);
+
+        let skins_dir = paths.root.join("skins");
+        std::fs::create_dir_all(&skins_dir).unwrap();
+        let skin_file = skins_dir.join("acc-1.png");
+        let cape_file = skins_dir.join("acc-1_cape.png");
+        std::fs::write(&skin_file, b"skin").unwrap();
+        std::fs::write(&cape_file, b"cape").unwrap();
+        service.set_skin_cooldown("acc-1", Duration::from_secs(30));
+
+        service.sign_out("acc-1").await.unwrap();
+        assert!(!skin_file.exists());
+        assert!(!cape_file.exists());
+        assert!(service.skin_cooldown_remaining("acc-1").is_none());
     }
 }

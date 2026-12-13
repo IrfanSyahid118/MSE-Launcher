@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -187,31 +187,59 @@ async fn pump_log_stream<R: AsyncRead + Unpin>(
     reader: R,
     tx: tokio::sync::mpsc::Sender<LogLine>,
 ) {
+    use tokio::io::AsyncBufReadExt;
+
+    const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
     let mut buf_reader = BufReader::new(reader);
     let mut buf = Vec::with_capacity(512);
 
     loop {
         buf.clear();
-        match buf_reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
-            Ok(_) => {
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
+        let mut saw_newline = false;
+        let mut read_err = false;
+        loop {
+            match buf_reader.fill_buf().await {
+                Ok([]) => break,
+                Ok(chunk) => {
+                    let newline_pos = chunk.iter().position(|&b| b == b'\n');
+                    let take_len = newline_pos.map(|p| p + 1).unwrap_or(chunk.len());
+                    let room = MAX_LOG_LINE_BYTES.saturating_sub(buf.len());
+                    let copy_len = take_len.min(room);
+                    if copy_len > 0 {
+                        buf.extend_from_slice(&chunk[..copy_len]);
+                    }
+                    buf_reader.consume(take_len);
+                    if newline_pos.is_some() {
+                        saw_newline = true;
+                        break;
+                    }
+                    if buf.len() >= MAX_LOG_LINE_BYTES {
+                        break;
+                    }
                 }
-                let line = String::from_utf8_lossy(&buf).into_owned();
-                if tx
-                    .send(LogLine {
-                        stream: stream_name.to_string(),
-                        line,
-                        time: Utc::now().to_rfc3339(),
-                    })
-                    .await
-                    .is_err()
-                {
+                Err(_) => {
+                    read_err = true;
                     break;
                 }
             }
-            Err(_) => break,
+        }
+        if read_err || (buf.is_empty() && !saw_newline) {
+            break;
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        let line = String::from_utf8_lossy(&buf).into_owned();
+        if tx
+            .send(LogLine {
+                stream: stream_name.to_string(),
+                line,
+                time: Utc::now().to_rfc3339(),
+            })
+            .await
+            .is_err()
+        {
+            break;
         }
     }
 }

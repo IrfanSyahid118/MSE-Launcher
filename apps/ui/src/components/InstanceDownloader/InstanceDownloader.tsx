@@ -31,6 +31,7 @@ import {
 import { errorMessage, invoke } from '../../api/launcher'
 import { registerInstallTask } from '../../api/task-registration'
 import { useAppStore } from '../../stores/app-store'
+import { useDebouncedValue } from '../../utils/launcher-helpers'
 import { GlassButton } from '../GlassButton/GlassButton'
 import { GlassSelect } from '../GlassSelect/GlassSelect'
 import { ProgressBar } from '../ProgressBar/ProgressBar'
@@ -40,15 +41,6 @@ import styles from './InstanceDownloader.module.css'
 
 const SEARCH_DEBOUNCE_MS = 300
 const PROVIDERS: ContentProviderId[] = ['modrinth', 'curseforge']
-
-function useDebouncedValue<T>(value: T, delayMs: number): T {
-  const [debounced, setDebounced] = useState(value)
-  useEffect(() => {
-    const handler = setTimeout(() => setDebounced(value), delayMs)
-    return () => clearTimeout(handler)
-  }, [value, delayMs])
-  return debounced
-}
 
 function formatCount(value: number): string {
   return new Intl.NumberFormat(undefined, {
@@ -103,6 +95,9 @@ export function InstanceDownloader({
 
   useEffect(() => {
     setWorldId('')
+    setProvider(type === 'world' ? 'curseforge' : 'modrinth')
+    setSelectedProject(null)
+    setSelectedVersionId(null)
   }, [instance.id, type])
 
   const targetLoader = useMemo<ContentLoader | undefined>(() => {
@@ -143,14 +138,13 @@ export function InstanceDownloader({
 
   useEffect(() => {
     if (items.length > 0) {
-      if (!selectedProject || !items.some((it) => it.id === selectedProject.id)) {
-        const first = items[0]
-        if (first) setSelectedProject(first)
-      }
+      setSelectedProject((prev) =>
+        prev && items.some((it) => it.id === prev.id) ? prev : (items[0] ?? null),
+      )
     } else {
       setSelectedProject(null)
     }
-  }, [items, selectedProject])
+  }, [items])
 
   const versionsFilter = useMemo(
     () => ({
@@ -652,10 +646,10 @@ export function InstanceDownloader({
 
                 {/* Progress / Install Action */}
                 <div className={styles.detailActionArea}>
-                  {installTaskId !== null && installProgress ? (
+                  {installTaskId !== null ? (
                     <ProgressBar
                       percent={percent}
-                      label={installProgress.stage || t('browse.installing')}
+                      label={installProgress?.stage || t('browse.installing')}
                     />
                   ) : (
                     <GlassButton

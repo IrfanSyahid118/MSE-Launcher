@@ -158,9 +158,15 @@ fn rollback_bytes(counter: Option<&Arc<AtomicU64>>, delta: u64) {
         return;
     }
     if let Some(c) = counter {
-        let _ = c.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(delta))
-        });
+        let mut cur = c.load(Ordering::Relaxed);
+        while let Err(actual) = c.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(delta),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
     }
 }
 
@@ -466,7 +472,7 @@ impl DownloadManager {
         if let Some(ref expected_sha1) = task.expected_sha1 {
             let actual_sha1 = hex::encode(sha1_hasher.finalize());
             if !actual_sha1.eq_ignore_ascii_case(expected_sha1) {
-                rollback_bytes(bytes_counter, downloaded_bytes);
+                rollback_bytes(bytes_counter, reported_bytes);
                 let _ = fs::remove_file(&temp_path).await;
                 return Err(LauncherErrorPayload::new(
                     launcher_types::ErrorCode::HashMismatch,
@@ -542,6 +548,13 @@ impl DownloadManager {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
         {
+            if let Ok(meta) = fs::symlink_metadata(parent).await {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(LauncherErrorPayload::invalid_input(
+                        "Direktori tujuan unduhan tidak boleh berupa symlink atau berkas.",
+                    ));
+                }
+            }
             fs::create_dir_all(parent).await.map_err(|e| {
                 LauncherErrorPayload::file_system(format!(
                     "Gagal membuat folder {:?}: {}",
@@ -699,8 +712,9 @@ impl DownloadManager {
                                 emit_ms.store(now, Ordering::Relaxed);
                             }
                             let bytes_done = comp_bytes.load(Ordering::Relaxed);
+                            let monotonic_files = comp_files.load(Ordering::Relaxed);
                             cb(DownloadProgress {
-                                completed_files: files_done,
+                                completed_files: monotonic_files,
                                 total_files,
                                 completed_bytes: bytes_done,
                                 total_bytes: total_bytes.max(bytes_done),
@@ -718,7 +732,8 @@ impl DownloadManager {
             let next = tokio::select! {
                 biased;
                 _ = wait_cancelled(Some(&cancelled)) => {
-                    join_set.shutdown().await;
+                    cancelled.store(true, Ordering::Relaxed);
+                    while join_set.join_next().await.is_some() {}
                     return Err(LauncherErrorPayload::new(
                         launcher_types::ErrorCode::Cancelled,
                         "Download dibatalkan oleh pengguna.",
@@ -732,10 +747,12 @@ impl DownloadManager {
             match res {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    join_set.shutdown().await;
+                    cancelled.store(true, Ordering::Relaxed);
+                    while join_set.join_next().await.is_some() {}
                     return Err(e);
                 }
                 Err(join_err) => {
+                    cancelled.store(true, Ordering::Relaxed);
                     join_set.shutdown().await;
                     return Err(LauncherErrorPayload::internal(format!(
                         "Task download task panic / gagal di-join: {}",

@@ -11,9 +11,11 @@ import type {
   DeviceCodeInfo,
   InstallModpackRequest,
   Instance,
+  InstanceContentEntry,
   InstanceScreenshot,
   InstanceServerEntry,
   IntegrationsStatus,
+  IpcResponse,
   JavaInstallation,
   LoaderGameSupport,
   LoaderType,
@@ -29,6 +31,7 @@ import type {
   SettingsPatch,
 } from '@mc/shared'
 import { invoke } from './launcher'
+import { useAppStore } from '../stores/app-store'
 
 export const queryKeys = {
   settings: ['settings'] as const,
@@ -41,10 +44,17 @@ export const queryKeys = {
   contentSearch: ['content', 'search'] as const,
   contentProject: ['content', 'project'] as const,
   contentVersions: ['content', 'versions'] as const,
+  contentIcons: ['content', 'icons'] as const,
   contentPlan: ['content', 'plan'] as const,
   contentWorlds: ['content', 'worlds'] as const,
+  downloadCacheStats: ['downloads', 'cacheStats'] as const,
   integrations: ['integrations'] as const,
+  storageOverview: ['storage', 'overview'] as const,
+  cleanerScan: (days?: number) => ['cleaner', 'scan', days] as const,
 }
+
+export type StorageOverview = IpcResponse<'storage:overview'>
+export type CleanerScanCategory = IpcResponse<'cleaner:scan'>[number]
 
 export function useSettings() {
   return useQuery<Settings>({
@@ -81,7 +91,11 @@ export function useCreateInstance() {
   return useMutation<Instance, unknown, CreateInstanceRequest>({
     mutationFn: (req) => invoke('instances:create', req),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.instances })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.storageOverview }),
+        queryClient.invalidateQueries({ queryKey: ['cleaner', 'scan'] }),
+      ])
     },
   })
 }
@@ -109,6 +123,7 @@ export function useRemoveInstance() {
     mutationFn: (id) => invoke('instances:remove', { id }),
     onSuccess: async (_, id) => {
       queryClient.removeQueries({ queryKey: ['content', 'updates', id] })
+      queryClient.removeQueries({ queryKey: [...queryKeys.contentIcons, id] })
       queryClient.removeQueries({ queryKey: [...queryKeys.contentPlan, id] })
       queryClient.removeQueries({ queryKey: [...queryKeys.contentWorlds, id] })
       queryClient.removeQueries({ queryKey: ['servers', id] })
@@ -116,6 +131,8 @@ export function useRemoveInstance() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
         queryClient.invalidateQueries({ queryKey: ['instances', 'screenshots'] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.storageOverview }),
+        queryClient.invalidateQueries({ queryKey: ['cleaner', 'scan'] }),
       ])
     },
   })
@@ -264,20 +281,6 @@ export function useSetActiveCape() {
   })
 }
 
-export function useInstallSkinResourcePack() {
-  const queryClient = useQueryClient()
-  return useMutation<
-    { updatedInstances: number; packFileName: string },
-    unknown,
-    { accountId: string; instanceIds: string[] }
-  >({
-    mutationFn: (req) => invoke('accounts:installSkinResourcePack', req),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.instances })
-    },
-  })
-}
-
 export function useBeginMicrosoftLogin() {
   return useMutation<DeviceCodeInfo, unknown, void>({
     mutationFn: () => invoke('auth:beginMicrosoft', undefined),
@@ -301,7 +304,8 @@ export function useSignOut() {
   const queryClient = useQueryClient()
   return useMutation<void, unknown, string>({
     mutationFn: (accountId) => invoke('auth:signOut', { accountId }),
-    onSuccess: async () => {
+    onSuccess: async (_, accountId) => {
+      useAppStore.getState().clearAccountSkinState(accountId)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.accounts }),
         queryClient.invalidateQueries({ queryKey: queryKeys.settings }),
@@ -331,7 +335,7 @@ export function useContentProject(
     queryFn: () =>
       invoke('content:project', { provider, projectId: projectId as string }),
     enabled: projectId !== null,
-    staleTime: 5 * 60_000,
+    staleTime: 30 * 60_000,
     retry: 1,
   })
 }
@@ -398,8 +402,10 @@ export function useInstallContent() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
         queryClient.invalidateQueries({ queryKey: ['content', 'updates', req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentIcons, req.instanceId] }),
         queryClient.invalidateQueries({ queryKey: [...queryKeys.contentPlan, req.instanceId] }),
         queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.storageOverview }),
       ])
     },
   })
@@ -417,8 +423,10 @@ export function useRemoveContent() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
         queryClient.invalidateQueries({ queryKey: ['content', 'updates', req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentIcons, req.instanceId] }),
         queryClient.invalidateQueries({ queryKey: [...queryKeys.contentPlan, req.instanceId] }),
         queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.storageOverview }),
       ])
     },
   })
@@ -436,8 +444,10 @@ export function useToggleContent() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.instances }),
         queryClient.invalidateQueries({ queryKey: ['content', 'updates', req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: [...queryKeys.contentIcons, req.instanceId] }),
         queryClient.invalidateQueries({ queryKey: [...queryKeys.contentPlan, req.instanceId] }),
         queryClient.invalidateQueries({ queryKey: [...queryKeys.contentWorlds, req.instanceId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.storageOverview }),
       ])
     },
   })
@@ -449,26 +459,6 @@ export function useIntegrations(enabled = true) {
     queryFn: () => invoke('integrations:status', undefined),
     enabled,
     staleTime: 30_000,
-  })
-}
-
-export function useSetCurseForgeKey() {
-  const queryClient = useQueryClient()
-  return useMutation<IntegrationsStatus, unknown, string | null>({
-    mutationFn: (apiKey) => invoke('integrations:setCurseForgeKey', { apiKey }),
-    onSuccess: (status) => {
-      queryClient.setQueryData(queryKeys.integrations, status)
-    },
-  })
-}
-
-export function useSetAzureClientId() {
-  const queryClient = useQueryClient()
-  return useMutation<IntegrationsStatus, unknown, string | null>({
-    mutationFn: (clientId) => invoke('integrations:setAzureClientId', { clientId }),
-    onSuccess: (status) => {
-      queryClient.setQueryData(queryKeys.integrations, status)
-    },
   })
 }
 
@@ -572,5 +562,48 @@ export function useInstanceScreenshots(instanceId?: string) {
     queryFn: () =>
       invoke('instances:listScreenshots', instanceId ? { instanceId } : {}),
     staleTime: 10_000,
+  })
+}
+
+export function contentEntryIconKey(
+  entry: Pick<InstanceContentEntry, 'provider' | 'projectId' | 'fileName'>,
+): string {
+  return `${entry.provider}:${entry.projectId}:${entry.fileName}`
+}
+
+export function useInstanceContentIcons(instanceId: string | null) {
+  return useQuery<Record<string, string>>({
+    queryKey: [...queryKeys.contentIcons, instanceId],
+    queryFn: () => invoke('content:resolveIcons', { instanceId: instanceId as string }),
+    enabled: Boolean(instanceId),
+    staleTime: 30 * 60_000,
+    retry: 1,
+  })
+}
+
+export function useDownloadCacheStats(enabled = true) {
+  return useQuery<{ files: number; bytes: number }>({
+    queryKey: queryKeys.downloadCacheStats,
+    queryFn: () => invoke('downloads:cacheStats', undefined),
+    enabled,
+    staleTime: 30_000,
+  })
+}
+
+export function useStorageOverview(enabled = true) {
+  return useQuery<StorageOverview>({
+    queryKey: queryKeys.storageOverview,
+    queryFn: () => invoke('storage:overview', undefined),
+    enabled,
+    staleTime: 15_000,
+  })
+}
+
+export function useCleanerScan(olderThanDays = 7, enabled = false) {
+  return useQuery<CleanerScanCategory[]>({
+    queryKey: queryKeys.cleanerScan(olderThanDays),
+    queryFn: () => invoke('cleaner:scan', { olderThanDays }),
+    enabled,
+    staleTime: 5_000,
   })
 }

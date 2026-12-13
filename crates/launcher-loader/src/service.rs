@@ -110,7 +110,7 @@ pub fn parse_installer_archive(bytes: &[u8]) -> Result<InstallerPlan, LauncherEr
     let mut install_profile_text: Option<String> = None;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| {
+        let entry = archive.by_index(i).map_err(|e| {
             LauncherErrorPayload::file_system(format!("Gagal membaca entri JAR: {}", e))
         })?;
         let entry_name = match entry.name() {
@@ -119,17 +119,50 @@ pub fn parse_installer_archive(bytes: &[u8]) -> Result<InstallerPlan, LauncherEr
         };
         match entry_name.as_str() {
             "version.json" => {
-                let mut text = String::new();
-                entry.read_to_string(&mut text).map_err(|e| {
-                    LauncherErrorPayload::file_system(format!("Gagal membaca version.json: {}", e))
+                const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
+                let mut buf = Vec::new();
+                entry
+                    .take((MAX_PROFILE_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        LauncherErrorPayload::file_system(format!(
+                            "Gagal membaca version.json: {}",
+                            e
+                        ))
+                    })?;
+                if buf.len() > MAX_PROFILE_BYTES {
+                    return Err(LauncherErrorPayload::invalid_input(
+                        "Berkas version.json dalam installer terlalu besar.",
+                    ));
+                }
+                let text = String::from_utf8(buf).map_err(|e| {
+                    LauncherErrorPayload::invalid_input(format!(
+                        "Encoding version.json tidak valid: {}",
+                        e
+                    ))
                 })?;
                 version_json_text = Some(text);
             }
             "install_profile.json" => {
-                let mut text = String::new();
-                entry.read_to_string(&mut text).map_err(|e| {
-                    LauncherErrorPayload::file_system(format!(
-                        "Gagal membaca install_profile.json: {}",
+                const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
+                let mut buf = Vec::new();
+                entry
+                    .take((MAX_PROFILE_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        LauncherErrorPayload::file_system(format!(
+                            "Gagal membaca install_profile.json: {}",
+                            e
+                        ))
+                    })?;
+                if buf.len() > MAX_PROFILE_BYTES {
+                    return Err(LauncherErrorPayload::invalid_input(
+                        "Berkas install_profile.json dalam installer terlalu besar.",
+                    ));
+                }
+                let text = String::from_utf8(buf).map_err(|e| {
+                    LauncherErrorPayload::invalid_input(format!(
+                        "Encoding install_profile.json tidak valid: {}",
                         e
                     ))
                 })?;
@@ -216,14 +249,23 @@ pub fn parse_installer_archive(bytes: &[u8]) -> Result<InstallerPlan, LauncherEr
                 .into_iter()
                 .flatten()
             {
-                if let Ok(mut entry) = archive.by_name(candidate) {
+                if let Ok(entry) = archive.by_name(candidate) {
+                    const MAX_UNIVERSAL_JAR_BYTES: usize = 32 * 1024 * 1024;
                     let mut buf = Vec::new();
-                    entry.read_to_end(&mut buf).map_err(|e| {
-                        LauncherErrorPayload::file_system(format!(
-                            "Gagal mengekstrak JAR universal installer: {}",
-                            e
-                        ))
-                    })?;
+                    entry
+                        .take((MAX_UNIVERSAL_JAR_BYTES + 1) as u64)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| {
+                            LauncherErrorPayload::file_system(format!(
+                                "Gagal mengekstrak JAR universal installer: {}",
+                                e
+                            ))
+                        })?;
+                    if buf.len() > MAX_UNIVERSAL_JAR_BYTES {
+                        return Err(LauncherErrorPayload::invalid_input(
+                            "Ukuran universal JAR installer melebihi batas yang diizinkan.",
+                        ));
+                    }
                     universal_jar_bytes = Some(buf);
                     break;
                 }
@@ -288,14 +330,36 @@ fn resolve_cli_java_path(path: &Path) -> Result<PathBuf, LauncherErrorPayload> {
 
 fn probe_java_major(exe: &Path) -> Option<u32> {
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("-version");
+    cmd.arg("-version")
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS")
+        .env_remove("CLASSPATH")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().ok()?;
+    let mut child = cmd.spawn().ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= std::time::Duration::from_secs(10) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+    let out = child.wait_with_output().ok()?;
     let text = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -390,13 +454,16 @@ fn find_java_executable(
     }
 
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let candidate = PathBuf::from(java_home).join("bin").join(exe_name);
-        if let Ok(validated) = resolve_cli_java_path(&candidate) {
-            if fallback.is_none() {
-                fallback = Some(validated.clone());
-            }
-            if let Some(major) = probe_java_major(&validated) {
-                candidates_with_major.push((validated, major));
+        let trimmed = java_home.trim().trim_matches('"').trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join("bin").join(exe_name);
+            if let Ok(validated) = resolve_cli_java_path(&candidate) {
+                if fallback.is_none() {
+                    fallback = Some(validated.clone());
+                }
+                if let Some(major) = probe_java_major(&validated) {
+                    candidates_with_major.push((validated, major));
+                }
             }
         }
     }
@@ -638,6 +705,149 @@ impl LoaderService {
             .await
     }
 
+    pub fn has_cached_profile(
+        &self,
+        loader_type: LoaderType,
+        minecraft_version: &str,
+        loader_version: Option<&str>,
+    ) -> bool {
+        let Ok(_) = launcher_security::validate_safe_single_component(minecraft_version) else {
+            return false;
+        };
+        if loader_type == LoaderType::Vanilla {
+            return true;
+        }
+        if let Some(lv) = loader_version {
+            if launcher_security::validate_safe_single_component(lv).is_err() {
+                return false;
+            }
+            let Some(profile_id) = Self::profile_id_for(loader_type, minecraft_version, lv) else {
+                return false;
+            };
+            Self::is_profile_cached_at(&self.paths.versions_dir, loader_type, &profile_id)
+        } else {
+            self.find_cached_loader_version(loader_type, minecraft_version)
+                .is_some()
+        }
+    }
+
+    fn profile_id_for(
+        loader_type: LoaderType,
+        minecraft_version: &str,
+        loader_version: &str,
+    ) -> Option<String> {
+        let id = match loader_type {
+            LoaderType::Vanilla => return None,
+            LoaderType::Fabric => format!("fabric-loader-{}-{}", loader_version, minecraft_version),
+            LoaderType::Quilt => format!("quilt-loader-{}-{}", loader_version, minecraft_version),
+            LoaderType::Forge => format!("forge-{}-{}", minecraft_version, loader_version),
+            LoaderType::Neoforge => format!("neoforge-{}-{}", minecraft_version, loader_version),
+        };
+        if launcher_security::validate_safe_single_component(&id).is_ok() {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    fn is_profile_cached_at(
+        versions_dir: &Path,
+        loader_type: LoaderType,
+        profile_id: &str,
+    ) -> bool {
+        let Ok(profile_dir) = launcher_security::safe_subpath(versions_dir, profile_id) else {
+            return false;
+        };
+        let Ok(profile_file) =
+            launcher_security::safe_subpath(&profile_dir, &format!("{profile_id}.json"))
+        else {
+            return false;
+        };
+        if launcher_security::ensure_descendants_no_symlink(versions_dir, &profile_file).is_err()
+            || !profile_file.is_file()
+        {
+            return false;
+        }
+        if matches!(loader_type, LoaderType::Forge | LoaderType::Neoforge) {
+            let Ok(marker_file) = launcher_security::safe_subpath(&profile_dir, ".installer_done")
+            else {
+                return false;
+            };
+            if !marker_file.is_file() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn find_cached_loader_version(
+        &self,
+        loader_type: LoaderType,
+        minecraft_version: &str,
+    ) -> Option<String> {
+        let entries = std::fs::read_dir(&self.paths.versions_dir).ok()?;
+        let mut candidates = Vec::new();
+        for entry in entries.flatten() {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().to_string();
+            let extracted = match loader_type {
+                LoaderType::Fabric => dir_name
+                    .strip_prefix("fabric-loader-")
+                    .and_then(|rest| rest.strip_suffix(&format!("-{}", minecraft_version))),
+                LoaderType::Quilt => dir_name
+                    .strip_prefix("quilt-loader-")
+                    .and_then(|rest| rest.strip_suffix(&format!("-{}", minecraft_version))),
+                LoaderType::Forge => {
+                    dir_name.strip_prefix(&format!("forge-{}-", minecraft_version))
+                }
+                LoaderType::Neoforge => {
+                    dir_name.strip_prefix(&format!("neoforge-{}-", minecraft_version))
+                }
+                LoaderType::Vanilla => None,
+            };
+            let Some(lv) = extracted.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if launcher_security::validate_safe_single_component(lv).is_ok()
+                && Self::is_profile_cached_at(&self.paths.versions_dir, loader_type, &dir_name)
+            {
+                candidates.push(lv.to_string());
+            }
+        }
+        candidates.sort_by(|a, b| crate::models::compare_loader_versions(a, b));
+        candidates.into_iter().next()
+    }
+
+    fn fallback_cached_loader_version(
+        &self,
+        loader_type: LoaderType,
+        minecraft_version: &str,
+        list_res: Result<Vec<LoaderVersionInfo>, LauncherErrorPayload>,
+    ) -> Result<String, LauncherErrorPayload> {
+        match list_res {
+            Ok(available) => available
+                .iter()
+                .find(|v| v.stable)
+                .or_else(|| available.first())
+                .map(|v| v.version.clone())
+                .ok_or_else(|| {
+                    LauncherErrorPayload::not_found(format!(
+                        "Tidak ada versi {:?} yang tersedia untuk Minecraft {}.",
+                        loader_type, minecraft_version
+                    ))
+                }),
+            Err(err) if err.code == ErrorCode::Network => self
+                .find_cached_loader_version(loader_type, minecraft_version)
+                .ok_or(err),
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn ensure_profile_with_java(
         &self,
         loader_type: LoaderType,
@@ -654,18 +864,8 @@ impl LoaderService {
         let chosen_version = if let Some(v) = loader_version {
             v.to_string()
         } else {
-            let available = self.list_versions(loader_type, minecraft_version).await?;
-            available
-                .iter()
-                .find(|v| v.stable)
-                .or_else(|| available.first())
-                .map(|v| v.version.clone())
-                .ok_or_else(|| {
-                    LauncherErrorPayload::not_found(format!(
-                        "Tidak ada versi {:?} yang tersedia untuk Minecraft {}.",
-                        loader_type, minecraft_version
-                    ))
-                })?
+            let list_res = self.list_versions(loader_type, minecraft_version).await;
+            self.fallback_cached_loader_version(loader_type, minecraft_version, list_res)?
         };
 
         launcher_security::validate_safe_single_component(minecraft_version)?;
@@ -862,13 +1062,19 @@ impl LoaderService {
             let java_bin = java_bin.clone();
             Box::pin(async move {
                 let paths = DataPaths::new(shared_dir.parent().unwrap_or(&shared_dir));
-                let exe = find_java_executable(&paths, java_bin.as_deref(), required_major)
-                    .ok_or_else(|| {
-                        LauncherErrorPayload::new(
-                            ErrorCode::JavaMissing,
-                            "Java tidak ditemukan untuk menjalankan installer Forge/NeoForge.",
-                        )
-                    })?;
+                let exe = tokio::task::spawn_blocking(move || {
+                    find_java_executable(&paths, java_bin.as_deref(), required_major)
+                })
+                .await
+                .map_err(|e| {
+                    LauncherErrorPayload::internal(format!("Pencarian Java gagal: {}", e))
+                })?
+                .ok_or_else(|| {
+                    LauncherErrorPayload::new(
+                        ErrorCode::JavaMissing,
+                        "Java tidak ditemukan untuk menjalankan installer Forge/NeoForge.",
+                    )
+                })?;
                 let _ = http;
                 run_java_install_client(&exe, &jar_path, &shared_dir).await
             })
@@ -900,7 +1106,12 @@ impl LoaderService {
             launcher_security::safe_subpath(&profile_dir, &format!("{profile_id}.json"))?;
         let marker_file = launcher_security::safe_subpath(&profile_dir, ".installer_done")?;
 
-        let plan = parse_installer_archive(bytes)?;
+        let bytes_owned = bytes.to_vec();
+        let plan = tokio::task::spawn_blocking(move || parse_installer_archive(&bytes_owned))
+            .await
+            .map_err(|e| {
+                LauncherErrorPayload::internal(format!("Parsing arsip installer gagal: {}", e))
+            })??;
         let resolved_profile = match plan {
             InstallerPlan::SimpleVersionJson(mut profile) => {
                 if profile.inherits_from.trim().is_empty() {
@@ -933,7 +1144,7 @@ impl LoaderService {
                         &self.paths.libraries_dir,
                         &dest,
                     )?;
-                    std::fs::write(&dest, jar_bytes).map_err(|e| {
+                    tokio::fs::write(&dest, &jar_bytes).await.map_err(|e| {
                         LauncherErrorPayload::file_system(format!(
                             "Gagal menyimpan universal JAR legacy Forge: {}",
                             e
@@ -968,7 +1179,20 @@ impl LoaderService {
                                 &self.paths.versions_dir,
                                 &parent_jar,
                             )?;
-                            let resp = self.http.get(&client_art.url).await?;
+                            let client_url =
+                                if let Some(rest) = client_art.url.trim().strip_prefix("http://") {
+                                    let host = rest.split(['/', ':', '?']).next().unwrap_or("");
+                                    if host.eq_ignore_ascii_case("127.0.0.1")
+                                        || host.eq_ignore_ascii_case("localhost")
+                                    {
+                                        client_art.url.trim().to_string()
+                                    } else {
+                                        format!("https://{}", rest)
+                                    }
+                                } else {
+                                    client_art.url.trim().to_string()
+                                };
+                            let resp = self.http.get(&client_url).await?;
                             let jar_data = resp.bytes().await.map_err(|e| {
                                 LauncherErrorPayload::network(format!(
                                     "Gagal mengunduh vanilla client JAR: {}",
@@ -996,12 +1220,14 @@ impl LoaderService {
                                     "Checksum SHA-1 vanilla client JAR tidak cocok.",
                                 ));
                             }
-                            std::fs::write(&parent_jar, &jar_data).map_err(|e| {
-                                LauncherErrorPayload::file_system(format!(
-                                    "Gagal menyimpan vanilla client JAR: {}",
-                                    e
-                                ))
-                            })?;
+                            tokio::fs::write(&parent_jar, &jar_data)
+                                .await
+                                .map_err(|e| {
+                                    LauncherErrorPayload::file_system(format!(
+                                        "Gagal menyimpan vanilla client JAR: {}",
+                                        e
+                                    ))
+                                })?;
                         }
                     }
                 }
@@ -1016,10 +1242,11 @@ impl LoaderService {
                     &launcher_profiles,
                 )?;
                 if !launcher_profiles.exists() {
-                    std::fs::write(
+                    tokio::fs::write(
                         &launcher_profiles,
                         br#"{"profiles":{},"clientToken":"","authenticationDatabase":{},"selectedProfile":""}"#,
                     )
+                    .await
                     .map_err(|e| {
                         LauncherErrorPayload::file_system(format!(
                             "Gagal membuat launcher_profiles.json stub: {}",
@@ -1037,20 +1264,44 @@ impl LoaderService {
                     &self.paths.cache_dir,
                     &format!("loader-installer-{}-{}.jar", nonce, std::process::id()),
                 )?;
-                {
-                    let mut temp_file = launcher_security::safe_create_new_file(&temp_jar, false)?;
-                    temp_file.write_all(&jar_bytes).map_err(|e| {
+                struct TempJarGuard {
+                    cache_dir: PathBuf,
+                    jar: Option<PathBuf>,
+                }
+                impl Drop for TempJarGuard {
+                    fn drop(&mut self) {
+                        if let Some(jar) = self.jar.take() {
+                            let _ =
+                                launcher_security::safe_remove_file_within(&self.cache_dir, &jar);
+                        }
+                    }
+                }
+                let _temp_jar_guard = TempJarGuard {
+                    cache_dir: self.paths.cache_dir.clone(),
+                    jar: Some(temp_jar.clone()),
+                };
+                let temp_jar_for_write = temp_jar.clone();
+                let jar_bytes_for_write = jar_bytes.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut temp_file =
+                        launcher_security::safe_create_new_file(&temp_jar_for_write, false)?;
+                    temp_file.write_all(&jar_bytes_for_write).map_err(|e| {
                         LauncherErrorPayload::file_system(format!(
                             "Gagal menyimpan installer JAR sementara: {}",
                             e
                         ))
                     })?;
-                }
+                    Ok::<_, LauncherErrorPayload>(())
+                })
+                .await
+                .map_err(|e| {
+                    LauncherErrorPayload::internal(format!(
+                        "Gagal menulis installer JAR sementara: {}",
+                        e
+                    ))
+                })??;
 
-                let run_res = runner(&temp_jar, &self.paths.shared_dir).await;
-                let _ =
-                    launcher_security::safe_remove_file_within(&self.paths.cache_dir, &temp_jar);
-                run_res?;
+                runner(&temp_jar, &self.paths.shared_dir).await?;
 
                 let mut generated: Option<LoaderProfile> = None;
                 if let Some(ref inst_ver_id) = installer_version_id {
@@ -1085,14 +1336,30 @@ impl LoaderService {
             }
         };
 
-        launcher_security::ensure_dir_within(&self.paths.versions_dir, &profile_dir, false)?;
-        write_json_atomic(&profile_file, &resolved_profile)?;
-        std::fs::write(&marker_file, b"ok").map_err(|e| {
-            LauncherErrorPayload::file_system(format!(
-                "Gagal menulis penanda instalasi loader: {}",
-                e
-            ))
-        })?;
+        let versions_dir_for_write = self.paths.versions_dir.clone();
+        let profile_dir_for_write = profile_dir.clone();
+        let profile_file_for_write = profile_file.clone();
+        let marker_file_for_write = marker_file.clone();
+        let profile_for_write = resolved_profile.clone();
+        tokio::task::spawn_blocking(move || {
+            launcher_security::ensure_dir_within(
+                &versions_dir_for_write,
+                &profile_dir_for_write,
+                false,
+            )?;
+            write_json_atomic(&profile_file_for_write, &profile_for_write)?;
+            std::fs::write(&marker_file_for_write, b"ok").map_err(|e| {
+                LauncherErrorPayload::file_system(format!(
+                    "Gagal menulis penanda instalasi loader: {}",
+                    e
+                ))
+            })?;
+            Ok::<_, LauncherErrorPayload>(())
+        })
+        .await
+        .map_err(|e| {
+            LauncherErrorPayload::internal(format!("Gagal menyimpan profil loader: {}", e))
+        })??;
         Ok(resolved_profile)
     }
 }
@@ -1158,5 +1425,57 @@ mod ps_tests {
             crate::merge::library_key("com.example:asset:1.0@zip"),
             crate::merge::library_key("com.example:asset:1.0@jar")
         );
+    }
+
+    #[tokio::test]
+    async fn test_offline_cached_forge_profile_resolves_without_loader_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = super::DataPaths::new(tmp.path());
+        let versions = super::VersionService::new(paths.clone());
+        let service = super::LoaderService::new(paths.clone(), versions);
+
+        let mc_dir = paths.versions_dir.join("1.20.1");
+        std::fs::create_dir_all(&mc_dir).unwrap();
+        std::fs::write(
+            mc_dir.join("1.20.1.json"),
+            r#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main","libraries":[]}"#,
+        )
+        .unwrap();
+
+        let forge_id = "forge-1.20.1-47.2.20";
+        let forge_dir = paths.versions_dir.join(forge_id);
+        std::fs::create_dir_all(&forge_dir).unwrap();
+        std::fs::write(forge_dir.join(".installer_done"), b"ok").unwrap();
+        std::fs::write(
+            forge_dir.join(format!("{forge_id}.json")),
+            format!(
+                r#"{{"id":"{forge_id}","inheritsFrom":"1.20.1","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[]}}"#
+            ),
+        )
+        .unwrap();
+
+        assert!(service.has_cached_profile(super::LoaderType::Forge, "1.20.1", None));
+        assert!(service.has_cached_profile(super::LoaderType::Forge, "1.20.1", Some("47.2.20")));
+
+        let offline_chosen = service
+            .fallback_cached_loader_version(
+                super::LoaderType::Forge,
+                "1.20.1",
+                Err(super::LauncherErrorPayload::network("offline")),
+            )
+            .expect("Offline network error must fall back to cached Forge version");
+        assert_eq!(offline_chosen, "47.2.20");
+
+        let detail = service
+            .ensure_profile_with_java(
+                super::LoaderType::Forge,
+                "1.20.1",
+                Some(&offline_chosen),
+                None,
+            )
+            .await
+            .expect("Cached Forge profile should resolve offline");
+        assert_eq!(detail.id, forge_id);
+        assert_eq!(detail.inherits_from.as_deref(), Some("1.20.1"));
     }
 }

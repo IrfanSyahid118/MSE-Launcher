@@ -17,6 +17,7 @@ export interface UpdateCheckResult {
   latestVersion: string
   updateAvailable: boolean
   installMode: InstallMode
+  canAutoInstall?: boolean | undefined
   assetName?: string | undefined
   downloadUrl?: string | undefined
   sizeBytes?: number | undefined

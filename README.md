@@ -20,18 +20,28 @@
 
 A lightweight desktop Minecraft launcher and instance manager built with **Tauri v2**, **Rust**, and **React 19** for Windows x64 and Linux x64.
 
-### Download & Choose Your Edition (Windows x64)
-Visit the **[Releases](https://github.com/IrfanSyahid118/MSE-Launcher/releases/latest)** page and choose the file that fits how you want to run MSE Launcher:
+### Download & Choose Your Edition (Windows x64 & Linux x64)
+Visit the **[Releases](https://github.com/IrfanSyahid118/MSE-Launcher/releases/latest)** page and choose the file for your platform:
+
+**Windows x64:**
 - **Standard Installer (`*_x64-setup.exe`) — Recommended:** Installs MSE Launcher normally on Windows with Start Menu / Desktop shortcuts.
 - **MSI Installer (`*_x64_en-US.msi`):** Alternative Microsoft Windows Installer package.
 - **Portable Edition (`*_Portable.exe`):** Run directly from any folder or USB drive without installing.
-- *(Ignore `latest.json` — it is only read automatically by the in-app updater.)*
+
+**Linux x64:**
+- **AppImage (`*_amd64.AppImage`) — Portable:** Single executable bundle for Linux distributions (mark executable with `chmod +x`). Supports in-app auto-updates.
+- **Debian / Ubuntu Package (`*_amd64.deb`):** System package installed via `apt` / `dpkg`. Updates are downloaded manually from GitHub Releases.
+- **Standalone Tarball (`*_linux-x86_64.tar.gz`):** Raw binary archive (`minecraft-launcher-desktop`). Updates are downloaded manually from GitHub Releases.
+
+**Release Verification & Updater Files:**
+- **`SHA256SUMS.txt`:** GNU `sha256sum` manifest for verifying the integrity of downloaded release artifacts.
+- **`latest.json`:** Update metadata read automatically by the in-app updater (no manual download needed).
 
 ### Key Features
 - **Version & Mod Loader Management:** Supports Vanilla releases, snapshots, beta/alpha versions, plus **Fabric**, **Quilt**, **NeoForge**, and **Forge** installers.
 - **Mod & Modpack Browser:** Search and install mods, modpacks (`.mrpack` and CurseForge `.zip`), resource packs, shader packs, and worlds from **Modrinth** and **CurseForge** with SHA-1 integrity verification.
 - **Microsoft & Offline Accounts + 3D Skin Viewer:** Sign in with Microsoft OAuth or create offline profiles, complete with an interactive WebGL 3D character preview (Classic 4px and Slim 3px models) and custom skin uploads.
-- **Built-in Auto-Updater (`v1.0.0-beta+`):** Check for updates directly inside the launcher. It automatically detects whether you are running the **Portable** or **Installer** edition, downloads the matching binary, verifies its SHA-256 checksum, and applies the update.
+- **Built-in Auto-Updater (`v1.0.0-beta+`):** Check for updates directly inside the launcher. It verifies `latest.json` and SHA-256 checksums over HTTPS: **Windows Installer (`*_x64-setup.exe`)**, **Windows Portable (`*_Portable.exe`)**, and **Linux AppImage (`*_amd64.AppImage`)** support automatic in-app updates, while Linux **`.deb`** and **`.tar.gz`** installations notify you and link to a manual download from GitHub Releases.
 - **Isolated Instances & Java Runtime Management:** Keep separate game directories per profile, automatically resolve Mojang Java runtimes (`jre-legacy`, `java-runtime-*`) or system Java, tune RAM limits and JVM presets, manage `servers.dat`, browse screenshots, and inspect live console/diagnostic bundles (`MCSE1:...`).
 - **Optional Discord Rich Presence:** Displays idle or in-game instance status via local Discord IPC (can be toggled off in Settings).
 - **Security Controls:** Windows DPAPI and Linux AES-256-GCM (`0600` key) encrypted token storage (`secrets.bin`), heap buffer `zeroize`, atomic JSON persistence with corruption quarantine, path traversal/symlink guards, and ZIP extraction quotas. See [SECURITY.md](SECURITY.md) for the full threat model.
@@ -42,18 +52,28 @@ Visit the **[Releases](https://github.com/IrfanSyahid118/MSE-Launcher/releases/l
 
 Launcher Minecraft desktop dan pengelola instance yang ringan dan modern, dibangun menggunakan **Tauri v2**, **Rust**, dan **React 19** untuk Windows x64 dan Linux x64.
 
-### Unduh & Pilih Jenis Aplikasi (Windows x64)
-Buka halaman **[Releases](https://github.com/IrfanSyahid118/MSE-Launcher/releases/latest)** lalu pilih file sesuai kebutuhanmu:
+### Unduh & Pilih Jenis Aplikasi (Windows x64 & Linux x64)
+Buka halaman **[Releases](https://github.com/IrfanSyahid118/MSE-Launcher/releases/latest)** lalu pilih file sesuai sistem operasi dan kebutuhanmu:
+
+**Windows x64:**
 - **Installer Standar (`*_x64-setup.exe`) — Direkomendasikan:** Memasang MSE Launcher seperti aplikasi Windows biasa lengkap dengan pintasan Start Menu / Desktop.
 - **MSI Installer (`*_x64_en-US.msi`):** Alternatif paket instalasi format Microsoft Windows Installer.
 - **Versi Portable (`*_Portable.exe`):** Langsung jalankan dari folder mana saja atau flashdisk tanpa perlu instalasi.
-- *(File `latest.json` tidak perlu diunduh manual — file ini dipakai otomatis oleh fitur auto-updater di dalam aplikasi.)*
+
+**Linux x64:**
+- **AppImage (`*_amd64.AppImage`) — Portable:** Berkas portabel tunggal untuk distro Linux (beri izin eksekusi `chmod +x`). Mendukung auto-updater di dalam aplikasi.
+- **Paket Debian / Ubuntu (`*_amd64.deb`):** Paket sistem yang dipasang melalui `apt` / `dpkg`. Pembaruan diunduh secara manual dari GitHub Releases.
+- **Arsip Tarball (`*_linux-x86_64.tar.gz`):** Arsip binary langsung (`minecraft-launcher-desktop`). Pembaruan diunduh secara manual dari GitHub Releases.
+
+**Berkas Verifikasi & Updater Rilis:**
+- **`SHA256SUMS.txt`:** Daftar checksum format GNU `sha256sum` untuk memverifikasi integritas file rilis yang diunduh.
+- **`latest.json`:** Metadata pembaruan yang dibaca otomatis oleh fitur auto-updater di dalam aplikasi (tidak perlu diunduh manual).
 
 ### Fitur Utama
 - **Pengelola Versi & Mod Loader:** Mendukung Minecraft Vanilla (Release, Snapshot, Beta/Alpha) serta instalasi otomatis **Fabric**, **Quilt**, **NeoForge**, dan **Forge**.
 - **Browser Mod & Modpack:** Cari dan pasang mod, modpack (`.mrpack` dan CurseForge `.zip`), resource pack, shader pack, serta world langsung dari **Modrinth** dan **CurseForge** lengkap dengan verifikasi integritas SHA-1.
 - **Akun Microsoft & Offline + 3D Skin Viewer:** Login dengan akun Microsoft atau gunakan profil offline, dilengkapi pratinjau karakter 3D interaktif (model Classic 4px & Slim 3px) dan unggah skin kustom.
-- **Auto-Updater Bawaan (`v1.0.0-beta+`):** Cek dan pasang pembaruan langsung dari launcher (sidebar bawah / Settings). Launcher otomatis mengenali apakah kamu memakai versi **Portable** atau **Installer**, memverifikasi SHA-256, lalu memperbarui aplikasi secara otomatis.
+- **Auto-Updater Bawaan (`v1.0.0-beta+`):** Cek pembaruan langsung dari launcher (sidebar bawah / Settings). Updater memverifikasi `latest.json` dan checksum SHA-256 melalui HTTPS: **Windows Installer (`*_x64-setup.exe`)**, **Windows Portable (`*_Portable.exe`)**, dan **Linux AppImage (`*_amd64.AppImage`)** mendukung pembaruan otomatis di dalam aplikasi, sedangkan instalasi Linux **`.deb`** dan **`.tar.gz`** menampilkan pengingat untuk mengunduh pembaruan secara manual dari GitHub Releases.
 - **Instance Terisolasi & Pengaturan Java:** Pisahkan folder game per instance, gunakan Java bawaan Mojang (`jre-legacy`, `java-runtime-*`) atau Java sistem, atur batas RAM & preset JVM, kelola daftar server multiplayer (`servers.dat`), buka galeri screenshot, serta pantau konsol live & diagnostic bundle (`MCSE1:...`).
 - **Discord Rich Presence (Opsional):** Menampilkan status sedang di menu atau bermain instance tertentu di Discord lokal (bisa dimatikan di Settings).
 - **Keamanan Data:** Penyimpanan token terenkripsi (Windows DPAPI & Linux AES-256-GCM `secrets.bin`), pembersihan memori sensitif (`zeroize`), penyimpanan JSON atomik, proteksi path traversal/symlink, serta batas ukuran ekstraksi arsip. Detail lengkap ada di [SECURITY.md](SECURITY.md).
@@ -62,7 +82,15 @@ Buka halaman **[Releases](https://github.com/IrfanSyahid118/MSE-Launcher/release
 
 ## Version History / Riwayat Versi
 
-### `v1.0.0-beta` — Initial Beta Release *(Latest)*
+### `v1.3.0-beta` — Offline Skin Stability, Performance & Reliability Improvements *(Latest)*
+- **EN:** Preserved offline player UUIDs when switching skin arm models, isolated CustomSkinLoader local skin files, parallelized CurseForge modpack metadata lookups, optimized updater & storage scans, added automated frontend/IPC tests, and cleaned up dead IPC handlers. Windows installers remain unsigned in beta—click **More info → Run anyway** if SmartScreen prompts, and verify downloads against `SHA256SUMS.txt`.
+- **ID:** Mempertahankan UUID offline saat mengganti model lengan skin, mengisolasi berkas skin lokal CustomSkinLoader, mempercepat instalasi modpack CurseForge secara paralel, mengoptimalkan cek pembaruan & pemindaian penyimpanan, menambahkan tes otomatis frontend/IPC, serta membersihkan IPC yang tidak terpakai. Installer Windows masih unsigned di rilis beta—klik **More info → Run anyway** bila muncul SmartScreen, lalu cocokkan hash dengan `SHA256SUMS.txt`.
+
+### `v1.2.2-beta` — Linux x64 Support, Security Hardening & Updater Improvements
+- **EN:** Added full **Linux x64** distribution (`.deb`, `.AppImage`, `.tar.gz`) with AES-256-GCM token storage (`0600` key file), `latest.json` multi-platform entries and `SHA256SUMS.txt` release checksums, in-app auto-update support for Linux AppImage (with manual GitHub Releases fallback for `.deb`/`.tar.gz`), security and archive/download hardening across the Rust workspace, and UI/consistency fixes. See [CHANGELOG.md](CHANGELOG.md) for details.
+- **ID:** Menambahkan dukungan rilis **Linux x64** (`.deb`, `.AppImage`, `.tar.gz`) beserta enkripsi token AES-256-GCM (`0600` key file), entri `linux-x86_64` pada `latest.json` dan checksum rilis `SHA256SUMS.txt`, pembaruan otomatis di aplikasi untuk Linux AppImage (serta pengalihan manual ke GitHub Releases untuk `.deb`/`.tar.gz`), penguatan keamanan arsip/unduhan di seluruh workspace Rust, serta perbaikan UI dan konsistensi versi. Lihat [CHANGELOG.md](CHANGELOG.md) untuk detail lengkap.
+
+### `v1.0.0-beta` — Initial Beta Release
 - **EN:** First beta release of MSE Launcher with Vanilla & mod loader management (Fabric, Quilt, NeoForge, Forge), Modrinth & CurseForge browser, Microsoft/offline accounts, 3D skin viewer, isolated instances, Java & RAM manager, server list manager, screenshot gallery, Discord Rich Presence, in-app SHA-256 verified auto-updater (**Portable** vs **Installer**), and compile-time CurseForge proxy support.
 - **ID:** Rilis beta pertama MSE Launcher dengan dukungan Vanilla & mod loader (Fabric, Quilt, NeoForge, Forge), browser Modrinth & CurseForge, akun Microsoft/offline, 3D skin viewer, instance terisolasi, pengelola Java & RAM, pengelola daftar server, galeri screenshot, Discord Rich Presence, auto-updater bawaan terverifikasi SHA-256 (**Portable** vs **Installer**), serta dukungan proxy CurseForge saat compile time.
 
@@ -74,7 +102,7 @@ Buka halaman **[Releases](https://github.com/IrfanSyahid118/MSE-Launcher/release
 MSE Launcher does **not** store a hardcoded CurseForge API key in source code.
 - **Official Release Binaries (`v1.0.0-beta+`):** Ship with a compile-time default proxy endpoint (`MCLAUNCHER_DEFAULT_CF_PROXY`) so CurseForge browsing works out of the box without exposing private URLs in the repository.
 - **Source Builds / Custom Configuration:**
-  - **Proxy Mode:** Set `CURSEFORGE_PROXY_URL` (or compile-time `MCLAUNCHER_DEFAULT_CF_PROXY`) or set `curseforgeProxyUrl` in `%APPDATA%\MCLauncher\integrations.json` (`~/.local/share/mclauncher/integrations.json` on Linux) pointing to an HTTPS reverse proxy (for example, a Cloudflare Worker that injects `x-api-key` server-side).
+  - **Proxy Mode:** Set `CURSEFORGE_PROXY_URL` (or compile-time `MCLAUNCHER_DEFAULT_CF_PROXY`) or set `curseforgeProxyUrl` in `%APPDATA%\MCLauncher\integrations.json` (`~/.local/share/MCLauncher/integrations.json` on Linux) pointing to an HTTPS reverse proxy (for example, a Cloudflare Worker that injects `x-api-key` server-side).
   - **Direct API Key (BYOK):** Set `CURSEFORGE_API_KEY` (environment variable) or store `curseforgeApiKey` in `integrations.json` / Settings.
 
 ### Microsoft OAuth Client ID
@@ -90,7 +118,7 @@ The launcher does **not** run analytics or telemetry servers. Outgoing connectio
 - **Mod Loaders** (`meta.fabricmc.net`, `maven.fabricmc.net`, `meta.quiltmc.org`, `maven.quiltmc.org`, `meta.neoforged.net`, `maven.minecraftforge.net`, `files.minecraftforge.net`): loader versions and installer artifacts.
 - **Mod Platforms** (`api.modrinth.com`, `cdn.modrinth.com`, `api.curseforge.com` or your configured CurseForge proxy, `edge.forgecdn.net`, `mediafilez.forgecdn.net`): searching and downloading mods/modpacks.
 - **GitHub Releases** (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`): only when checking for or downloading launcher updates.
-- **Crafatar** (`crafatar.com`): fallback 3D skin texture lookup by Microsoft account UUID when an account has no cached/uploaded local skin texture URL.
+- **MC-Heads** (`mc-heads.net`): fallback 3D skin texture lookup by Microsoft account UUID when an account has no cached/uploaded local skin texture URL.
 - **Discord Local IPC** (optional): connects only to the local Discord desktop client socket when Rich Presence is enabled.
 
 ---

@@ -27,22 +27,45 @@ async fn cf_get_json<T: serde::de::DeserializeOwned>(
         ));
     }
 
-    let mut req = http.request(reqwest::Method::GET, url)?;
-    if !using_proxy && !api_key.is_empty() {
-        req = req.header("x-api-key", api_key);
+    const MAX_RETRIES: u32 = 3;
+    let mut attempt = 0u32;
+    loop {
+        let mut req = http.request(reqwest::Method::GET, url)?;
+        if !using_proxy && !api_key.is_empty() {
+            req = req.header("x-api-key", api_key);
+        }
+
+        match req.send().await {
+            Ok(res) => {
+                let status = res.status();
+                if (status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT)
+                    && attempt < MAX_RETRIES
+                {
+                    attempt += 1;
+                    let delay_ms = 500u64 * (1u64 << (attempt - 1));
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                check_cf_status(status.is_success(), status.as_u16(), context)?;
+                return res.json::<T>().await.map_err(|e| {
+                    LauncherErrorPayload::network(format!(
+                        "Gagal membaca respon CurseForge saat {context}: {e}"
+                    ))
+                });
+            }
+            Err(e) => {
+                if attempt < MAX_RETRIES {
+                    attempt += 1;
+                    let delay_ms = 500u64 * (1u64 << (attempt - 1));
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return Err(LauncherErrorPayload::network(format!(
+                    "Gagal menghubungi CurseForge saat {context}: {e}"
+                )));
+            }
+        }
     }
-
-    let res = req.send().await.map_err(|e| {
-        LauncherErrorPayload::network(format!("Gagal menghubungi CurseForge saat {context}: {e}"))
-    })?;
-    let status = res.status();
-    check_cf_status(status.is_success(), status.as_u16(), context)?;
-
-    res.json::<T>().await.map_err(|e| {
-        LauncherErrorPayload::network(format!(
-            "Gagal membaca respon CurseForge saat {context}: {e}"
-        ))
-    })
 }
 
 fn check_cf_status(
@@ -496,4 +519,58 @@ pub(crate) async fn get_curseforge_content_type_with_base(
         .class_id
         .map(type_from_class_id)
         .unwrap_or(ContentType::Mod))
+}
+
+#[derive(Debug, Deserialize)]
+struct CfModsBatchResponse {
+    data: Vec<CfMod>,
+}
+
+pub(crate) async fn get_curseforge_project_icons_batch_with_base(
+    http: &HttpClient,
+    api_base: &str,
+    api_key: &str,
+    project_ids: &[u64],
+) -> Result<std::collections::HashMap<String, String>, LauncherErrorPayload> {
+    let mut out = std::collections::HashMap::new();
+    let base = api_base.trim_end_matches('/');
+    let using_proxy = is_proxy_base(base);
+    if (api_key.is_empty() && !using_proxy) || project_ids.is_empty() {
+        return Ok(out);
+    }
+
+    let unique: Vec<u64> = {
+        let mut seen = std::collections::HashSet::new();
+        project_ids
+            .iter()
+            .copied()
+            .filter(|id| *id > 0 && seen.insert(*id))
+            .collect()
+    };
+
+    let url = format!("{}/mods", base);
+    for chunk in unique.chunks(50) {
+        let mut req = http
+            .request(reqwest::Method::POST, &url)?
+            .json(&serde_json::json!({ "modIds": chunk }));
+        if !using_proxy && !api_key.is_empty() {
+            req = req.header("x-api-key", api_key);
+        }
+        let Ok(res) = req.send().await else {
+            continue;
+        };
+        if !res.status().is_success() {
+            continue;
+        }
+        if let Ok(parsed) = res.json::<CfModsBatchResponse>().await {
+            for m in parsed.data {
+                let raw_icon = m.logo.and_then(|l| l.thumbnail_url.or(l.url));
+                if let Some(icon) = crate::modpack::sanitize_icon_url(raw_icon.as_deref()) {
+                    out.insert(m.id.to_string(), icon);
+                }
+            }
+        }
+    }
+
+    Ok(out)
 }

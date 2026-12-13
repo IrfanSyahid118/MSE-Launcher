@@ -58,6 +58,9 @@ jobs:
       - name: Typecheck TypeScript
         run: pnpm typecheck
 
+      - name: Run frontend and IPC tests
+        run: pnpm test:ui
+
       - name: Build UI bundle
         run: pnpm build:ui
 
@@ -124,7 +127,7 @@ jobs:
           test -f "$BIN_FILE" && tar -czf "ci-artifacts/ubuntu/MSE.Launcher_${APP_VER}_linux-x86_64.tar.gz" -C target/release minecraft-launcher-desktop
 
       - name: Upload built app artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: app-build-${{ runner.os }}
           path: ci-artifacts/

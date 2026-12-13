@@ -2,35 +2,38 @@ import type { CleanupSummary, LauncherErrorData } from '@mc/shared'
 import type { QueryClient } from '@tanstack/react-query'
 import type { Translate } from '../i18n'
 import { consumeBufferedTaskEvent, useAppStore } from '../stores/app-store'
+import { formatBytes } from '../utils/launcher-helpers'
 import { queryKeys } from './queries'
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes} B`
-  }
-  const units = ['KB', 'MB', 'GB', 'TB']
-  let value = bytes / 1024
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit += 1
-  }
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`
-}
 
 export function handleCleanupTaskDone(
   result: unknown,
   t: Translate,
+  queryClient?: QueryClient,
 ): void {
   const { setCleanupTaskId, pushToast } = useAppStore.getState()
   setCleanupTaskId(null)
+  if (queryClient) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.downloadCacheStats })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.storageOverview })
+    void queryClient.invalidateQueries({ queryKey: ['cleaner', 'scan'] })
+  }
   const summary = result as CleanupSummary | undefined
-  pushToast(
-    t('instances.cleanupDone', {
-      files: summary?.removedFiles ?? 0,
-      size: formatBytes(summary?.freedBytes ?? 0),
-    }),
-  )
+  const files = summary?.removedFiles ?? 0
+  const size = formatBytes(summary?.freedBytes ?? 0)
+  const scheduledFiles = summary?.scheduledFiles ?? 0
+  const scheduledBytes = summary?.scheduledBytes ?? 0
+  if (scheduledFiles > 0 || scheduledBytes > 0) {
+    pushToast(
+      t('instances.cleanupDoneScheduled', {
+        files,
+        size,
+        scheduledFiles,
+        scheduledSize: formatBytes(scheduledBytes),
+      }),
+    )
+    return
+  }
+  pushToast(t('instances.cleanupDone', { files, size }))
 }
 
 export function handleLaunchTaskDone(queryClient: QueryClient): void {
@@ -77,6 +80,11 @@ export function registerLaunchTask(taskId: string, queryClient: QueryClient): vo
     handleLaunchTaskDone(queryClient)
     return
   }
+  if (store.launchInstanceId === null) {
+    // Game already exited before launch:start resolved; avoid leaving a dangling launchTaskId.
+    void queryClient.invalidateQueries({ queryKey: queryKeys.instances })
+    return
+  }
   store.setLaunchTaskId(taskId)
   if (buffered?.progress) {
     store.setLaunchProgress(buffered.progress)
@@ -86,7 +94,11 @@ export function registerLaunchTask(taskId: string, queryClient: QueryClient): vo
   }
 }
 
-export function registerCleanupTask(taskId: string, t: Translate): void {
+export function registerCleanupTask(
+  taskId: string,
+  t: Translate,
+  queryClient?: QueryClient,
+): void {
   const store = useAppStore.getState()
   const buffered = consumeBufferedTaskEvent(taskId)
   if (buffered?.error) {
@@ -95,10 +107,29 @@ export function registerCleanupTask(taskId: string, t: Translate): void {
     return
   }
   if (buffered?.done) {
-    handleCleanupTaskDone(buffered.done.result, t)
+    handleCleanupTaskDone(buffered.done.result, t, queryClient)
     return
   }
   store.setCleanupTaskId(taskId)
+}
+
+export function registerUpdateTask(taskId: string): void {
+  const store = useAppStore.getState()
+  const buffered = consumeBufferedTaskEvent(taskId)
+  if (buffered?.error) {
+    store.setUpdateTaskId(null)
+    store.setUpdateProgress(null)
+    store.setUpdateErrorMsg(buffered.error.message)
+    store.pushToast(buffered.error.message, 'error')
+    return
+  }
+  if (buffered?.done) {
+    store.setUpdateTaskId(null)
+    store.setUpdateProgress(null)
+    return
+  }
+  store.setUpdateTaskId(taskId)
+  store.setUpdateProgress(buffered?.progress ?? null)
 }
 
 export function registerInstallTask(

@@ -488,12 +488,12 @@ pub async fn query_minecraft_server_status(
             .get("players")
             .and_then(|p| p.get("online"))
             .and_then(|v| v.as_u64())
-            .map(|n| n as u32);
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let players_max = parsed
             .get("players")
             .and_then(|p| p.get("max"))
             .and_then(|v| v.as_u64())
-            .map(|n| n as u32);
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
 
         let motd = parsed
             .get("description")

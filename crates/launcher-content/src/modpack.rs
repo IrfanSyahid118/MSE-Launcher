@@ -150,7 +150,7 @@ fn create_pending_modpack_instance<'a>(
     Ok((new_inst, guard, modpack_entry))
 }
 
-fn sanitize_icon_url(raw: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_icon_url(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
         return None;
@@ -760,8 +760,14 @@ where
         return Err(e);
     }
 
-    let modrinth_text = read_zip_text(&modpack_archive_path, "modrinth.index.json")?;
-    let curseforge_text = read_zip_text(&modpack_archive_path, "manifest.json")?;
+    let archive_for_meta = modpack_archive_path.clone();
+    let (modrinth_text, curseforge_text) = tokio::task::spawn_blocking(move || {
+        let m = read_zip_text(&archive_for_meta, "modrinth.index.json")?;
+        let c = read_zip_text(&archive_for_meta, "manifest.json")?;
+        Ok::<_, LauncherErrorPayload>((m, c))
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Gagal membaca arsip modpack: {}", e)))??;
 
     if modrinth_text.is_none() && curseforge_text.is_none() {
         let _ = fs::remove_dir_all(&staging_dir);
@@ -772,7 +778,13 @@ where
 
     on_progress("Mengekstrak dan memproses struktur modpack...", 1, 3);
     let unpacked_dir = staging_dir.join("unpacked");
-    extract_zip(&modpack_archive_path, &unpacked_dir, &[])?;
+    let archive_for_unpack = modpack_archive_path.clone();
+    let unpacked_for_task = unpacked_dir.clone();
+    tokio::task::spawn_blocking(move || extract_zip(&archive_for_unpack, &unpacked_for_task, &[]))
+        .await
+        .map_err(|e| {
+            LauncherErrorPayload::internal(format!("Gagal mengekstrak arsip modpack: {}", e))
+        })??;
 
     let (
         mut instance,
@@ -940,21 +952,80 @@ where
         let mut entries = Vec::new();
         let mut blocked_mods = Vec::new();
         let mut failed_mods = Vec::new();
+
+        use futures_util::stream::{self, StreamExt};
+        let unique_projects: Vec<u64> = {
+            let mut seen = std::collections::HashSet::new();
+            manifest
+                .files
+                .iter()
+                .filter(|f| seen.insert(f.project_id))
+                .map(|f| f.project_id)
+                .collect()
+        };
+
+        let type_results: Vec<(u64, Result<ContentType, LauncherErrorPayload>)> =
+            stream::iter(unique_projects)
+                .map(|pid| {
+                    let cancel = Arc::clone(&cancel_flag);
+                    async move {
+                        if let Err(e) = check_modpack_cancelled(&cancel) {
+                            return (pid, Err(e));
+                        }
+                        let res = get_curseforge_content_type_with_base(
+                            http,
+                            curseforge_base,
+                            cf_api_key,
+                            &pid.to_string(),
+                        )
+                        .await;
+                        (pid, res)
+                    }
+                })
+                .buffer_unordered(6)
+                .collect()
+                .await;
+        check_modpack_cancelled(&cancel_flag)?;
+
         let mut cf_types_cache: HashMap<u64, ContentType> = HashMap::new();
+        let mut type_errors: HashMap<u64, LauncherErrorPayload> = HashMap::new();
+        for (pid, res) in type_results {
+            match res {
+                Ok(t) => {
+                    cf_types_cache.insert(pid, t);
+                }
+                Err(e) => {
+                    type_errors.insert(pid, e);
+                }
+            }
+        }
 
-        for file_ref in manifest.files {
-            check_modpack_cancelled(&cancel_flag)?;
+        let file_results = stream::iter(manifest.files)
+            .map(|file_ref| {
+                let cancel = Arc::clone(&cancel_flag);
+                async move {
+                    if let Err(e) = check_modpack_cancelled(&cancel) {
+                        return (file_ref, Err(e));
+                    }
+                    let res = get_curseforge_file_with_base(
+                        http,
+                        curseforge_base,
+                        cf_api_key,
+                        &file_ref.project_id.to_string(),
+                        file_ref.file_id,
+                    )
+                    .await;
+                    (file_ref, res)
+                }
+            })
+            .buffer_unordered(6)
+            .collect::<Vec<_>>()
+            .await;
+        check_modpack_cancelled(&cancel_flag)?;
+
+        for (file_ref, res) in file_results {
             let proj_id_str = file_ref.project_id.to_string();
-
-            match get_curseforge_file_with_base(
-                http,
-                curseforge_base,
-                cf_api_key,
-                &proj_id_str,
-                file_ref.file_id,
-            )
-            .await
-            {
+            match res {
                 Ok(file_detail) => {
                     let cv = cf_to_version(&file_detail);
                     let dl_url = match (file_detail.download_url.as_ref(), cv.download_url) {
@@ -967,35 +1038,25 @@ where
                             continue;
                         }
                     };
-                    let content_type =
-                        if let Some(&cached) = cf_types_cache.get(&file_ref.project_id) {
-                            cached
-                        } else {
-                            match get_curseforge_content_type_with_base(
-                                http,
-                                curseforge_base,
-                                cf_api_key,
-                                &proj_id_str,
-                            )
-                            .await
-                            {
-                                Ok(resolved) => {
-                                    cf_types_cache.insert(file_ref.project_id, resolved);
-                                    resolved
-                                }
-                                Err(e) => {
-                                    failed_mods.push(format!(
-                                        "{}:{} ({})",
-                                        file_ref.project_id, file_ref.file_id, e.message
-                                    ));
-                                    continue;
-                                }
-                            }
-                        };
+                    let content_type = match cf_types_cache.get(&file_ref.project_id) {
+                        Some(&resolved) => resolved,
+                        None => {
+                            let err_msg = type_errors
+                                .get(&file_ref.project_id)
+                                .map(|e| e.message.as_str())
+                                .unwrap_or("Tipe proyek CurseForge tidak tersedia.");
+                            failed_mods.push(format!(
+                                "{}:{} ({})",
+                                file_ref.project_id, file_ref.file_id, err_msg
+                            ));
+                            continue;
+                        }
+                    };
                     let target_dir = match content_type {
                         ContentType::Resourcepack => mc_dir.join("resourcepacks"),
                         ContentType::Shader => mc_dir.join("shaderpacks"),
                         ContentType::Datapack => mc_dir.join("datapacks"),
+                        ContentType::World => mc_dir.join("saves"),
                         _ => mc_dir.join("mods"),
                     };
                     let dest = safe_modpack_file_path(&target_dir, &cv.file_name)?;
@@ -1077,29 +1138,34 @@ where
     let mc_dir =
         launcher_security::safe_subpath(&paths.instances_dir, &instance.id)?.join("minecraft");
 
-    let copy_res = launcher_security::ensure_dir_within(&paths.instances_dir, &mc_dir, false)
-        .and_then(|_| {
-            if overrides_dir.exists() && overrides_dir.is_dir() {
-                copy_recursive(&overrides_dir, &mc_dir).map_err(|e| {
+    let instances_root_for_copy = paths.instances_dir.clone();
+    let mc_dir_for_copy = mc_dir.clone();
+    let overrides_for_copy = overrides_dir.clone();
+    let unpacked_for_copy = unpacked_dir.clone();
+    let copy_res = tokio::task::spawn_blocking(move || {
+        launcher_security::ensure_dir_within(&instances_root_for_copy, &mc_dir_for_copy, false)?;
+        if overrides_for_copy.exists() && overrides_for_copy.is_dir() {
+            copy_recursive(&overrides_for_copy, &mc_dir_for_copy).map_err(|e| {
+                LauncherErrorPayload::file_system(format!("Gagal menyalin folder overrides: {}", e))
+            })?;
+        }
+        if provider == ContentProviderId::Modrinth {
+            let client_overrides = unpacked_for_copy.join("client-overrides");
+            if client_overrides.exists() && client_overrides.is_dir() {
+                copy_recursive(&client_overrides, &mc_dir_for_copy).map_err(|e| {
                     LauncherErrorPayload::file_system(format!(
-                        "Gagal menyalin folder overrides: {}",
+                        "Gagal menyalin folder client-overrides: {}",
                         e
                     ))
                 })?;
             }
-            if provider == ContentProviderId::Modrinth {
-                let client_overrides = unpacked_dir.join("client-overrides");
-                if client_overrides.exists() && client_overrides.is_dir() {
-                    copy_recursive(&client_overrides, &mc_dir).map_err(|e| {
-                        LauncherErrorPayload::file_system(format!(
-                            "Gagal menyalin folder client-overrides: {}",
-                            e
-                        ))
-                    })?;
-                }
-            }
-            Ok(())
-        });
+        }
+        Ok::<_, LauncherErrorPayload>(())
+    })
+    .await
+    .map_err(|e| {
+        LauncherErrorPayload::internal(format!("Gagal menyalin overrides modpack: {}", e))
+    })?;
 
     if let Err(e) = copy_res {
         let _ = instances.remove(&instance.id);

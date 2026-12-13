@@ -396,6 +396,7 @@ impl Drop for SecretCache {
 pub struct SecretStore {
     secrets_path: PathBuf,
     cache: Arc<StdRwLock<SecretCache>>,
+    persist_lock: Arc<StdMutex<()>>,
     unquarantined_load_error: Arc<StdMutex<Option<String>>>,
 }
 
@@ -404,6 +405,7 @@ impl SecretStore {
         let store = Self {
             secrets_path,
             cache: Arc::new(StdRwLock::new(SecretCache::default())),
+            persist_lock: Arc::new(StdMutex::new(())),
             unquarantined_load_error: Arc::new(StdMutex::new(None)),
         };
         store.load_from_disk();
@@ -435,17 +437,17 @@ impl SecretStore {
         let load_res: Result<HashMap<String, Zeroizing<String>>, String> = (|| {
             let encrypted_bytes = fs::read(&self.secrets_path)
                 .map_err(|e| format!("gagal membaca {}: {}", self.secrets_path.display(), e))?;
-            let mut decrypted_bytes = dpapi::decrypt_bytes(&encrypted_bytes, &self.secrets_path)
-                .map_err(|e| format!("gagal mendekripsi secrets.bin: {}", e.message))?;
-            let parsed = serde_json::from_slice::<HashMap<String, String>>(&decrypted_bytes)
+            let decrypted_bytes = Zeroizing::new(
+                dpapi::decrypt_bytes(&encrypted_bytes, &self.secrets_path)
+                    .map_err(|e| format!("gagal mendekripsi secrets.bin: {}", e.message))?,
+            );
+            serde_json::from_slice::<HashMap<String, String>>(&decrypted_bytes)
                 .map_err(|e| format!("gagal mem-parsing secrets json: {}", e))
                 .map(|raw| {
                     raw.into_iter()
                         .map(|(k, v)| (k, Zeroizing::new(v)))
                         .collect()
-                });
-            decrypted_bytes.zeroize();
-            parsed
+                })
         })();
 
         match load_res {
@@ -560,13 +562,21 @@ impl SecretStore {
     }
 
     pub fn set_sync(&self, key: &str, value: &str) -> Result<(), LauncherErrorPayload> {
-        let mut cache = self.cache.write().map_err(|_| {
-            LauncherErrorPayload::internal("Lock SecretStore mengalami poison error.")
+        let _persist_guard = self.persist_lock.lock().map_err(|_| {
+            LauncherErrorPayload::internal("Lock persistensi SecretStore mengalami poison error.")
         })?;
-        let mut next = SecretCache(cache.0.clone());
+        let mut next = {
+            let cache = self.cache.read().map_err(|_| {
+                LauncherErrorPayload::internal("Lock SecretStore mengalami poison error.")
+            })?;
+            SecretCache(cache.0.clone())
+        };
         let wrapped = Zeroizing::new(value.to_string());
         next.0.insert(key.to_string(), wrapped.clone());
         self.persist_to_disk(&next.0)?;
+        let mut cache = self.cache.write().map_err(|_| {
+            LauncherErrorPayload::internal("Lock SecretStore mengalami poison error.")
+        })?;
         if let Some(mut old_val) = cache.0.insert(key.to_string(), wrapped) {
             old_val.zeroize();
         }
@@ -574,26 +584,41 @@ impl SecretStore {
     }
 
     pub fn delete_sync(&self, key: &str) -> Result<(), LauncherErrorPayload> {
-        let mut cache = self.cache.write().map_err(|_| {
-            LauncherErrorPayload::internal("Lock SecretStore mengalami poison error.")
+        let _persist_guard = self.persist_lock.lock().map_err(|_| {
+            LauncherErrorPayload::internal("Lock persistensi SecretStore mengalami poison error.")
         })?;
-        if !cache.0.contains_key(key) {
-            return Ok(());
-        }
-        let mut next = SecretCache(cache.0.clone());
+        let mut next = {
+            let cache = self.cache.read().map_err(|_| {
+                LauncherErrorPayload::internal("Lock SecretStore mengalami poison error.")
+            })?;
+            if !cache.0.contains_key(key) {
+                return Ok(());
+            }
+            SecretCache(cache.0.clone())
+        };
         if let Some(mut removed_clone) = next.0.remove(key) {
             removed_clone.zeroize();
         }
         self.persist_to_disk(&next.0)?;
+        let mut cache = self.cache.write().map_err(|_| {
+            LauncherErrorPayload::internal("Lock SecretStore mengalami poison error.")
+        })?;
         if let Some(mut old_val) = cache.0.remove(key) {
             old_val.zeroize();
         }
         Ok(())
     }
 
-    #[allow(clippy::unused_async)]
     pub async fn get(&self, key: &str) -> Option<Zeroizing<String>> {
-        self.get_sync(key)
+        let store = self.clone();
+        let key_owned = key.to_string();
+        match tokio::task::spawn_blocking(move || store.get_sync(&key_owned)).await {
+            Ok(val) => val,
+            Err(e) => {
+                eprintln!("[SecretStore] Task SecretStore gagal: {e}");
+                None
+            }
+        }
     }
 
     pub async fn set(&self, key: &str, value: &str) -> Result<(), LauncherErrorPayload> {
@@ -715,5 +740,26 @@ mod tests {
             .set("second_key", "second_val")
             .await
             .expect("second write after recovery should succeed");
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_json_inside_valid_ciphertext_is_quarantined() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("secrets.bin");
+        let encrypted_bad_json = dpapi::encrypt_bytes(b"{not-valid-json", &path).unwrap();
+        fs::write(&path, &encrypted_bad_json).unwrap();
+
+        let store = SecretStore::new(path.clone());
+        assert!(store.get("any").await.is_none());
+        store.set("recovered", "ok").await.unwrap();
+        assert_eq!(
+            store.get("recovered").await.as_deref().map(String::as_str),
+            Some("ok")
+        );
+        let has_corrupt = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(has_corrupt);
     }
 }

@@ -389,14 +389,15 @@ impl LaunchService {
         if account.account_type == AccountType::Microsoft {
             if account.tokens.is_none() {
                 let secret_key = format!("tokens:{}", account.id);
-                if let Some(secret_data) = self.secrets.get(&secret_key).await {
-                    let tokens =
-                        serde_json::from_str::<launcher_types::AccountTokens>(&secret_data)
-                            .map_err(|_| {
-                                LauncherErrorPayload::auth_failed(
-                                    "Token sesi akun Microsoft korup atau tidak valid. Silakan masuk kembali.",
-                                )
-                            })?;
+                if let Some(mut secret_data) = self.secrets.get(&secret_key).await {
+                    let parsed =
+                        serde_json::from_str::<launcher_types::AccountTokens>(&secret_data);
+                    zeroize::Zeroize::zeroize(&mut secret_data);
+                    let tokens = parsed.map_err(|_| {
+                        LauncherErrorPayload::auth_failed(
+                            "Token sesi akun Microsoft korup atau tidak valid. Silakan masuk kembali.",
+                        )
+                    })?;
                     account.tokens = Some(tokens);
                 } else {
                     return Err(LauncherErrorPayload::auth_failed(
@@ -417,7 +418,16 @@ impl LaunchService {
             };
 
             if needs_refresh {
-                account = self.auth.refresh_session(&account).await?;
+                match self.auth.refresh_session(&account).await {
+                    Ok(refreshed) => account = refreshed,
+                    Err(err) if err.code == launcher_types::ErrorCode::Network => {
+                        tracing::warn!(
+                            "Tidak ada koneksi internet saat menyegarkan sesi Microsoft ({}); melanjutkan peluncuran offline dengan sesi tersimpan.",
+                            err.message
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         if cancelled.load(Ordering::Relaxed) {
@@ -440,6 +450,10 @@ impl LaunchService {
         let loader_java_path = if matches!(
             instance.loader.loader_type,
             launcher_types::LoaderType::Forge | launcher_types::LoaderType::Neoforge
+        ) && !self.loaders.has_cached_profile(
+            instance.loader.loader_type,
+            &instance.minecraft_version,
+            instance.loader.version.as_deref(),
         ) {
             let parent_detail = self
                 .versions
@@ -449,7 +463,7 @@ impl LaunchService {
                 .java_version
                 .as_ref()
                 .map(|j| j.major_version)
-                .unwrap_or(17);
+                .unwrap_or(8);
             let req_comp = parent_detail
                 .java_version
                 .as_ref()
@@ -720,7 +734,7 @@ impl LaunchService {
         vars.insert("auth_access_token", token);
         let has_token =
             account.account_type == AccountType::Microsoft && !token.is_empty() && token != "0";
-        let auth_session = format!("{}:{}", token, account.uuid);
+        let mut auth_session = format!("{}:{}", token, account.uuid);
         vars.insert("auth_session", auth_session.as_str());
         let is_legacy_args = detail.arguments.is_none();
         let user_type = if account.account_type == AccountType::Microsoft {
@@ -822,7 +836,11 @@ impl LaunchService {
         final_args.extend(game_args);
 
         if let Some(server) = server_address {
-            let base_mc_version = detail.inherits_from.as_deref().unwrap_or(&detail.id);
+            let base_mc_version = detail
+                .inherits_from
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&detail.id);
             final_args.extend(build_quick_connect_args(base_mc_version, server));
         }
 
@@ -839,10 +857,18 @@ impl LaunchService {
                         "Path argfile mengandung karakter bukan UTF-8.",
                     )
                 })?;
+                for arg in &mut final_args {
+                    zeroize::Zeroize::zeroize(arg);
+                }
                 (vec![format!("@{}", argfile_str)], Some(argfile_path))
             } else {
                 (final_args, None)
             };
+        zeroize::Zeroize::zeroize(&mut auth_session);
+        if let Some(ref mut tok) = account.tokens {
+            zeroize::Zeroize::zeroize(&mut tok.access_token);
+            zeroize::Zeroize::zeroize(&mut tok.refresh_token);
+        }
 
         on_progress(make_stage_progress(
             "Meluncurkan proses Minecraft...",
@@ -882,12 +908,19 @@ impl LaunchService {
                     let _ = launcher_security::safe_remove_file_within(&inst_dir_exit, &argfile);
                 }
             }
-            let _ =
-                launcher_security::safe_remove_dir_all_within(&inst_dir_exit, &natives_dir_exit);
             let map = Arc::clone(&running_map);
             let id = inst_id_clone.clone();
             let cb = Arc::clone(&on_exit_cb);
+            let inst_dir_cleanup = inst_dir_exit.clone();
+            let natives_dir_cleanup = natives_dir_exit.clone();
             tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = launcher_security::safe_remove_dir_all_within(
+                        &inst_dir_cleanup,
+                        &natives_dir_cleanup,
+                    );
+                })
+                .await;
                 // Remove running slot before notifying callers so an immediate relaunch sees the slot free.
                 {
                     let mut guard = map.write().await;
@@ -955,70 +988,21 @@ impl LaunchService {
             }
         }
 
-        if let Ok(mut updated_inst) = self.instances.get(instance_id) {
-            updated_inst.last_played_at = Some(chrono::Utc::now().to_rfc3339());
-            if let Err(e) = self.instances.update(updated_inst) {
-                tracing::warn!(
-                    "Gagal menyimpan last_played_at instance {}: {:?}",
-                    instance_id,
-                    e
-                );
-            }
+        let played_at = chrono::Utc::now().to_rfc3339();
+        if let Err(e) = self.instances.update_with(instance_id, move |inst| {
+            inst.last_played_at = Some(played_at);
+            Ok(())
+        }) {
+            tracing::warn!(
+                "Gagal menyimpan last_played_at instance {}: {:?}",
+                instance_id,
+                e
+            );
         }
 
         launcher_platform::trim_working_set();
 
         Ok(pid)
-    }
-
-    fn prepare_skin_resourcepack(
-        &self,
-        account: &launcher_types::Account,
-        game_dir: &std::path::Path,
-    ) {
-        let is_slim = account
-            .skin_variant
-            .as_deref()
-            .map(|v| v.eq_ignore_ascii_case("slim"))
-            .unwrap_or(false);
-
-        let skins_dir = self.paths.root.join("skins");
-        let read_cached_skin = || -> Option<Vec<u8>> {
-            launcher_security::validate_instance_id(&account.id).ok()?;
-            let cached =
-                launcher_security::safe_subpath(&skins_dir, &format!("{}.png", account.id)).ok()?;
-            launcher_security::ensure_descendants_no_symlink(&skins_dir, &cached).ok()?;
-            std::fs::read(cached).ok()
-        };
-
-        let skin_bytes = if let Some(ref skin_source) = account.skin_url {
-            if skin_source.starts_with("data:image/") {
-                skin_source
-                    .split_once(',')
-                    .and_then(|(_, b64)| decode_base64(b64))
-            } else {
-                read_cached_skin()
-            }
-        } else {
-            read_cached_skin()
-        };
-
-        let final_skin_bytes =
-            skin_bytes.unwrap_or_else(|| launcher_archive::get_default_skin_bytes(is_slim));
-
-        if final_skin_bytes.is_empty() {
-            return;
-        }
-
-        let rp_dir = game_dir.join("resourcepacks");
-        let rp_zip = rp_dir.join("SkinLoader-ResourcePack.zip");
-        let _ = launcher_archive::build_skin_resourcepack(&final_skin_bytes, &rp_zip);
-
-        let options_file = game_dir.join("options.txt");
-        let _ = launcher_archive::activate_resourcepack_in_options(
-            &options_file,
-            "SkinLoader-ResourcePack.zip",
-        );
     }
 
     #[doc(hidden)]
@@ -1069,19 +1053,6 @@ impl LaunchService {
         if has_custom_skin || has_csl_mod {
             self.prepare_custom_skin_loader(account, game_dir, cancelled)
                 .await?;
-        }
-
-        if has_custom_skin {
-            let this = self.clone();
-            let account_owned = account.clone();
-            let game_dir_owned = game_dir.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                this.prepare_skin_resourcepack(&account_owned, &game_dir_owned);
-            })
-            .await
-            .map_err(|e| {
-                LauncherErrorPayload::internal(format!("Gagal membangun resource pack skin: {}", e))
-            })?;
         }
 
         Ok(())
@@ -1170,8 +1141,6 @@ impl LaunchService {
                         if let Some(ref p) = user_skin_lower_path {
                             let _ = std::fs::copy(src, p);
                         }
-                        let _ = std::fs::copy(src, local_skins_dir.join("Steve.png"));
-                        let _ = std::fs::copy(src, local_skins_dir.join("Alex.png"));
                         let _ = std::fs::copy(src, local_skins_dir.join("default.png"));
                     };
                     let write_skin_targets = |bytes: &[u8]| {
@@ -1181,8 +1150,6 @@ impl LaunchService {
                         if let Some(ref p) = user_skin_lower_path {
                             let _ = std::fs::write(p, bytes);
                         }
-                        let _ = std::fs::write(local_skins_dir.join("Steve.png"), bytes);
-                        let _ = std::fs::write(local_skins_dir.join("Alex.png"), bytes);
                         let _ = std::fs::write(local_skins_dir.join("default.png"), bytes);
                     };
 
@@ -1196,7 +1163,7 @@ impl LaunchService {
                     if let Some(ref skin_source) = account_skin {
                         if skin_source.starts_with("data:image/") {
                             if let Some((_, b64)) = skin_source.split_once(',') {
-                                if let Some(bytes) = decode_base64(b64) {
+                                if let Some(bytes) = launcher_security::decode_base64(b64) {
                                     if is_valid_csl_png_bytes(&bytes) {
                                         write_skin_targets(&bytes);
                                     }
@@ -1266,31 +1233,35 @@ impl LaunchService {
             let _ = tokio::task::spawn_blocking(move || {
                 if user_skin_path_chk.exists() {
                     if is_valid_csl_png_file(&user_skin_path_chk) {
-                        if launcher_security::ensure_dir_within(&root_dir_chk, &skins_dir_chk, true)
-                            .is_ok()
-                            && launcher_security::ensure_descendants_no_symlink(
+                        if let Ok(png_bytes) = std::fs::read(&user_skin_path_chk) {
+                            let src_canon = dunce::canonicalize(&user_skin_path_chk).ok();
+                            if launcher_security::ensure_dir_within(
+                                &root_dir_chk,
                                 &skins_dir_chk,
-                                &cached_skin_chk,
+                                true,
                             )
                             .is_ok()
-                        {
-                            let _ = std::fs::copy(&user_skin_path_chk, &cached_skin_chk);
+                                && launcher_security::ensure_descendants_no_symlink(
+                                    &skins_dir_chk,
+                                    &cached_skin_chk,
+                                )
+                                .is_ok()
+                            {
+                                write_csl_alias_if_distinct(
+                                    &src_canon,
+                                    &cached_skin_chk,
+                                    &png_bytes,
+                                );
+                            }
+                            if let Some(ref p) = user_skin_lower_chk {
+                                write_csl_alias_if_distinct(&src_canon, p, &png_bytes);
+                            }
+                            write_csl_alias_if_distinct(
+                                &src_canon,
+                                &local_skins_dir_chk.join("default.png"),
+                                &png_bytes,
+                            );
                         }
-                        if let Some(ref p) = user_skin_lower_chk {
-                            let _ = std::fs::copy(&user_skin_path_chk, p);
-                        }
-                        let _ = std::fs::copy(
-                            &user_skin_path_chk,
-                            local_skins_dir_chk.join("Steve.png"),
-                        );
-                        let _ = std::fs::copy(
-                            &user_skin_path_chk,
-                            local_skins_dir_chk.join("Alex.png"),
-                        );
-                        let _ = std::fs::copy(
-                            &user_skin_path_chk,
-                            local_skins_dir_chk.join("default.png"),
-                        );
                     } else {
                         let _ = std::fs::remove_file(&user_skin_path_chk);
                     }
@@ -1327,6 +1298,15 @@ impl LaunchService {
                     }
                     let _ = std::fs::copy(src, local_capes_dir.join("default.png"));
                 };
+                let clear_cape_targets = || {
+                    if let Some(ref p) = target_cape {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if let Some(ref p) = target_cape_lower {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    let _ = std::fs::remove_file(local_capes_dir.join("default.png"));
+                };
                 let cached_cape_ok = cached_cape.exists()
                     && launcher_security::ensure_descendants_no_symlink(&skins_dir, &cached_cape)
                         .is_ok();
@@ -1335,7 +1315,7 @@ impl LaunchService {
                 if let Some(ref cape_source) = account_cape {
                     if cape_source.starts_with("data:image/") {
                         if let Some((_, b64)) = cape_source.split_once(',') {
-                            if let Some(bytes) = decode_base64(b64) {
+                            if let Some(bytes) = launcher_security::decode_base64(b64) {
                                 if is_valid_csl_png_bytes(&bytes) {
                                     write_cape_targets(&bytes);
                                 }
@@ -1354,11 +1334,44 @@ impl LaunchService {
                     }
                 } else if cached_cape_ok {
                     copy_cape_targets(&cached_cape);
+                } else {
+                    clear_cape_targets();
                 }
 
-                // Preserve existing CustomSkinLoader.json so user customizations stay intact.
+                // Preserve user CustomSkinLoader.json customizations, while keeping our LocalSkin arm model synced.
                 let config_file = csl_dir.join("CustomSkinLoader.json");
-                if !config_file.exists() {
+                if config_file.exists() {
+                    if let Ok(raw) = std::fs::read_to_string(&config_file) {
+                        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            let mut updated = false;
+                            if let Some(loadlist) =
+                                doc.get_mut("loadlist").and_then(|v| v.as_array_mut())
+                            {
+                                for entry in loadlist.iter_mut() {
+                                    let is_local_skin = entry.get("name").and_then(|n| n.as_str())
+                                        == Some("LocalSkin");
+                                    if is_local_skin
+                                        && entry.get("model").and_then(|m| m.as_str())
+                                            != Some(model_str.as_str())
+                                    {
+                                        if let Some(obj) = entry.as_object_mut() {
+                                            obj.insert(
+                                                "model".to_string(),
+                                                serde_json::Value::String(model_str.clone()),
+                                            );
+                                            updated = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if updated {
+                                if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
+                                    let _ = std::fs::write(&config_file, serialized);
+                                }
+                            }
+                        }
+                    }
+                } else {
                     let default_config = serde_json::json!({
                         "version": "14.15",
                         "loadlist": [
@@ -1429,13 +1442,17 @@ impl LaunchService {
             let _ = tokio::task::spawn_blocking(move || {
                 if target_cape_chk.exists() {
                     if is_valid_csl_png_file(&target_cape_chk) {
-                        if let Some(ref p) = target_cape_lower_chk {
-                            let _ = std::fs::copy(&target_cape_chk, p);
+                        if let Ok(png_bytes) = std::fs::read(&target_cape_chk) {
+                            let src_canon = dunce::canonicalize(&target_cape_chk).ok();
+                            if let Some(ref p) = target_cape_lower_chk {
+                                write_csl_alias_if_distinct(&src_canon, p, &png_bytes);
+                            }
+                            write_csl_alias_if_distinct(
+                                &src_canon,
+                                &local_capes_dir_chk.join("default.png"),
+                                &png_bytes,
+                            );
                         }
-                        let _ = std::fs::copy(
-                            &target_cape_chk,
-                            local_capes_dir_chk.join("default.png"),
-                        );
                     } else {
                         let _ = std::fs::remove_file(&target_cape_chk);
                     }
@@ -1473,7 +1490,13 @@ impl LaunchService {
                         "Path Java kustom instance belum ditentukan.",
                     )
                 })?;
-            return self.java.validate(custom_path);
+            let custom_path_owned = custom_path.to_string();
+            let java_svc = self.java.clone();
+            return tokio::task::spawn_blocking(move || java_svc.validate(&custom_path_owned))
+                .await
+                .map_err(|e| {
+                    LauncherErrorPayload::internal(format!("Validasi Java gagal: {}", e))
+                })?;
         }
 
         if let Some(global_custom) = settings
@@ -1483,7 +1506,13 @@ impl LaunchService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return self.java.validate(global_custom);
+            let global_path_owned = global_custom.to_string();
+            let java_svc = self.java.clone();
+            return tokio::task::spawn_blocking(move || java_svc.validate(&global_path_owned))
+                .await
+                .map_err(|e| {
+                    LauncherErrorPayload::internal(format!("Validasi Java gagal: {}", e))
+                })?;
         }
 
         if settings.java.prefer_managed {
@@ -1498,7 +1527,7 @@ impl LaunchService {
             let on_prog_java = Arc::clone(on_progress);
             let started_download = Arc::new(AtomicBool::new(false));
             let started_flag = Arc::clone(&started_download);
-            return self
+            let ensure_res = self
                 .java
                 .ensure(
                     required_major,
@@ -1531,6 +1560,16 @@ impl LaunchService {
                     cancelled,
                 )
                 .await;
+            match ensure_res {
+                Ok(inst) => return Ok(inst),
+                Err(err) if err.code == launcher_types::ErrorCode::Network => {
+                    tracing::warn!(
+                        "Gagal memeriksa/mengunduh Java managed saat offline ({}); mencoba deteksi Java lokal.",
+                        err.message
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         let java_svc = self.java.clone();
@@ -1617,30 +1656,6 @@ fn is_valid_csl_png_bytes(bytes: &[u8]) -> bool {
     bytes.len() <= MAX_TEXTURE_BYTES && bytes.starts_with(&PNG_MAGIC)
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean = input.trim_matches(|c: char| c.is_whitespace() || c == '=');
-    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for &b in clean.as_bytes() {
-        let val = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
 fn supports_quick_play(mc_version: &str) -> bool {
     let trimmed = mc_version.trim();
     if trimmed.is_empty() {
@@ -1716,6 +1731,19 @@ pub fn build_quick_connect_args(mc_version: &str, server_address: &str) -> Vec<S
         ],
         (host, None) => vec!["--server".to_string(), host.to_string()],
     }
+}
+
+fn write_csl_alias_if_distinct(
+    src_canon: &Option<std::path::PathBuf>,
+    dst: &std::path::Path,
+    bytes: &[u8],
+) {
+    if let (Some(src), Ok(dst_c)) = (src_canon.as_ref(), dunce::canonicalize(dst)) {
+        if &dst_c == src {
+            return;
+        }
+    }
+    let _ = std::fs::write(dst, bytes);
 }
 
 struct NativesDirGuard {

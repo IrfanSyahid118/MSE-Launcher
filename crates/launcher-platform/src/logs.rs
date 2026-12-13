@@ -518,8 +518,10 @@ fn read_optional_error_file(path: &PathBuf, max_lines: usize) -> Vec<String> {
 
 pub fn strip_ansi(input: &str) -> String {
     static ANSI_RE: OnceLock<Regex> = OnceLock::new();
-    let re =
-        ANSI_RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("valid ansi regex"));
+    let re = ANSI_RE.get_or_init(|| {
+        Regex::new(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+            .expect("valid ansi regex")
+    });
     re.replace_all(input, "").into_owned()
 }
 
@@ -529,12 +531,12 @@ pub fn sanitize_log_text(input: &str) -> String {
     let patterns = PATTERNS.get_or_init(|| {
         vec![
             (
-                Regex::new(r#"(?i)(access[_-]?token|refresh[_-]?token|session[_-]?token|x-api-key|client[_-]?secret|mc[_-]?access[_-]?token)\s*([:=])\s*"([^"]*)""#)
+                Regex::new(r#"(?i)(access[_-]?token|refresh[_-]?token|session[_-]?token|x-api-key|client[_-]?secret|mc[_-]?access[_-]?token|api[_-]?key)\s*([:=])\s*"([^"]*)""#)
                     .expect("valid debug token regex"),
                 "$1$2\"[REDACTED]\"",
             ),
             (
-                Regex::new(r#"(?i)(access[_-]?token|refresh[_-]?token|session[_-]?token|x-api-key|client[_-]?secret|mc[_-]?access[_-]?token)\s*([:=])\s*([^\s,"']+)"#)
+                Regex::new(r#"(?i)(access[_-]?token|refresh[_-]?token|session[_-]?token|x-api-key|client[_-]?secret|mc[_-]?access[_-]?token|api[_-]?key)\s*([:=])\s*([^\s,"']+)"#)
                     .expect("valid token regex"),
                 "$1$2[REDACTED]",
             ),
@@ -544,8 +546,12 @@ pub fn sanitize_log_text(input: &str) -> String {
                 "$1[REDACTED]$3",
             ),
             (
-                Regex::new(r#"(?i)(--accessToken\s+)(\S+)"#).expect("valid cli token regex"),
+                Regex::new(r#"(?i)(--accessToken(?:\s+|=))(\S+)"#).expect("valid cli token regex"),
                 "$1[REDACTED]",
+            ),
+            (
+                Regex::new(r#"(?i)(XBL3\.0\s+x=)[^;\s]+;[^\s"']+"#).expect("valid xbl regex"),
+                "$1<UHS>;[REDACTED]",
             ),
             (
                 Regex::new(r#"(?i)(Authorization\s*[:=]\s*)\S+(?:\s+\S+)?"#)
@@ -567,7 +573,7 @@ pub fn sanitize_log_text(input: &str) -> String {
                 "$1<USER>$3",
             ),
             (
-                Regex::new(r"(/(?:Users|home)/)([^/\r\n]+)(/)")
+                Regex::new(r#"(/(?:Users|home)/)([^/\r\n"']+)(/)"#)
                     .expect("valid unix path with slash regex"),
                 "$1<USER>$3",
             ),
@@ -581,7 +587,7 @@ pub fn sanitize_log_text(input: &str) -> String {
                 "$1<USER>",
             ),
             (
-                Regex::new(r"(/(?:Users|home)/)([^/\r\n]+)").expect("valid unix path regex"),
+                Regex::new(r#"(/(?:Users|home)/)([^/\r\n"']+)"#).expect("valid unix path regex"),
                 "$1<USER>",
             ),
         ]
@@ -590,7 +596,7 @@ pub fn sanitize_log_text(input: &str) -> String {
     let mut out = strip_ansi(input);
     if let Ok(override_root) = std::env::var("MCLAUNCHER_DATA_ROOT") {
         let trimmed = override_root.trim();
-        if !trimmed.is_empty() {
+        if trimmed.len() >= 4 && std::path::Path::new(trimmed).is_absolute() {
             let escaped = regex::escape(trimmed);
             if let Ok(re) = Regex::new(&format!("(?i){}", escaped)) {
                 out = re.replace_all(&out, "<DATA_ROOT>").into_owned();
@@ -831,5 +837,15 @@ mod tests {
         };
         let formatted = format_log_line(&utf8_entry);
         assert!(formatted.contains("ok"));
+    }
+
+    #[test]
+    fn test_sanitize_preserves_json_delimiters_and_strips_csi_osc() {
+        let raw = "\x1b[?25l\x1b]0;Minecraft\x07{\"home\":\"/home/secretuser\",\"xbl\":\"XBL3.0 x=uhs123;tok456\"} api_key=cf_secret_key";
+        let clean = sanitize_log_text(raw);
+        assert_eq!(
+            clean,
+            "{\"home\":\"/home/<USER>\",\"xbl\":\"XBL3.0 x=<UHS>;[REDACTED]\"} api_key=[REDACTED]"
+        );
     }
 }

@@ -35,6 +35,7 @@ import type { LoaderGameSupport, LoaderVersionInfo, MinecraftVersionInfo } from 
  * dipanggil dari renderer.
  */
 export interface IpcInvokeMap {
+  'system:appVersion': { req: void; res: string }
   'system:memoryInfo': { req: void; res: MemoryInfo }
   'settings:get': { req: void; res: Settings }
   'settings:set': { req: SettingsPatch; res: Settings }
@@ -67,23 +68,6 @@ export interface IpcInvokeMap {
     }
     res: Account
   }
-  'accounts:installSkinResourcePack': {
-    req: {
-      accountId: string
-      instanceIds: string[]
-    }
-    res: {
-      updatedInstances: number
-      packFileName: string
-    }
-  }
-  'accounts:exportSkinResourcePack': {
-    req: {
-      accountId: string
-      destinationPath: string
-    }
-    res: string
-  }
   'auth:createOffline': { req: { username: string }; res: Account }
   'instances:list': { req: void; res: Instance[] }
   'instances:create': { req: CreateInstanceRequest; res: Instance }
@@ -97,7 +81,31 @@ export interface IpcInvokeMap {
     req: { instanceId?: string | undefined }
     res: InstanceScreenshot[]
   }
+  'downloads:cacheStats': { req: void; res: { files: number; bytes: number } }
   'downloads:cleanup': { req: void; res: { taskId: string } }
+  'storage:overview': {
+    req: void
+    res: {
+      totalBytes: number
+      totalFiles: number
+      items: { id: string; bytes: number; files: number }[]
+    }
+  }
+  'storage:openData': { req: void; res: void }
+  'cleaner:scan': {
+    req: { olderThanDays?: number | undefined }
+    res: {
+      id: string
+      risk: 'safe' | 'review'
+      bytes: number
+      files: number
+      entries: { label: string; bytes: number }[]
+      requiresIdle: boolean
+      appliesOnRestart: boolean
+      disabledReason: string | null
+    }[]
+  }
+  'cleaner:run': { req: { ids: string[]; olderThanDays?: number | undefined }; res: { taskId: string } }
   'launch:start': {
     req: { instanceId: string; versionId: string; serverAddress?: string | undefined }
     res: { taskId: string }
@@ -111,11 +119,14 @@ export interface IpcInvokeMap {
   'auth:signOut': { req: { accountId: string }; res: void }
   'java:detect': { req: void; res: JavaInstallation[] }
   'java:validate': { req: { path: string }; res: JavaInstallation }
-  'java:ensure': { req: { major: number }; res: { taskId: string } }
   'content:search': { req: SearchQuery; res: SearchResult }
   'content:project': {
     req: { provider: ContentProviderId; projectId: string }
     res: ContentProject
+  }
+  'content:resolveIcons': {
+    req: { instanceId: string }
+    res: Record<string, string>
   }
   'content:versions': {
     req: { provider: ContentProviderId; projectId: string; filter: ContentFilter }
@@ -189,14 +200,6 @@ export interface IpcInvokeMap {
     res: ServerPingStatus
   }
   'integrations:status': { req: void; res: IntegrationsStatus }
-  'integrations:setCurseForgeKey': {
-    req: { apiKey: string | null }
-    res: IntegrationsStatus
-  }
-  'integrations:setAzureClientId': {
-    req: { clientId: string | null }
-    res: IntegrationsStatus
-  }
   'tasks:cancel': { req: { taskId: string }; res: void }
   'shell:openExternal': { req: { url: string }; res: void }
   'logs:launcherHistory': { req: void; res: LogLine[] }

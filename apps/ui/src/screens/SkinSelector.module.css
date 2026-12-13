@@ -4,7 +4,6 @@
   height: 100%;
   width: 100%;
   overflow: hidden;
-  background: var(--bg-solid);
   position: relative;
 }
 
@@ -20,7 +19,7 @@
   display: flex;
   gap: 26px;
   min-width: 0;
-  padding: 16px 18px 96px 0;
+  padding: 0;
   overflow-y: auto;
 }
 
@@ -211,6 +210,99 @@
   gap: 20px;
   min-width: 0;
   padding-top: 6px;
+  padding-bottom: 24px;
+}
+
+.cooldownNotice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.cooldownNotice svg {
+  flex: none;
+  color: var(--color-brand-highlight);
+}
+
+.cslBanner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  background: rgba(251, 191, 36, 0.08);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.cslBannerHeader {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.cslBannerHeader svg {
+  flex: none;
+  margin-top: 2px;
+  color: #fbbf24;
+}
+
+.cslBannerActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cslInstallBtn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  background: var(--color-brand);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: filter var(--dur-fast) var(--ease-out);
+}
+
+.cslInstallBtn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.cslInstallBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.cslBrowseBtn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--divider);
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.cslBrowseBtn:hover {
+  background: var(--surface-elevated);
 }
 
 .section {
@@ -340,73 +432,6 @@
   color: var(--text-primary);
 }
 
-/* Banner demo akun */
-.demoBanner {
-  position: absolute;
-  bottom: 16px;
-  left: 24px;
-  right: 268px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 10px 12px 10px 16px;
-  border-radius: var(--radius-lg);
-  background: var(--surface-elevated);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-float);
-  z-index: 40;
-}
-
-.bannerInfo {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.infoIcon {
-  color: var(--text-secondary);
-  flex: none;
-}
-
-.bannerText {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.bannerTitle {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-
-.bannerDesc {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.microsoftButton {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 32px;
-  padding: 0 14px;
-  border-radius: var(--radius-control);
-  background: var(--green-fill);
-  color: var(--on-accent);
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex: none;
-}
-
-.microsoftButton:hover {
-  background: var(--green-fill-hover);
-}
-
 /* Dialog edit skin */
 .editLayout {
   display: grid;
@@ -433,27 +458,6 @@
   font-size: 12.5px;
   font-weight: 700;
   color: var(--text-primary);
-}
-
-.capeList {
-  display: flex;
-  gap: 8px;
-}
-
-.capeOption {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  width: 64px;
-  height: 78px;
-  border-radius: var(--radius-md);
-  background: var(--accent-soft);
-  border: 1px solid var(--green-fill);
-  color: var(--color-brand-highlight);
-  font-size: 11px;
-  font-weight: 600;
 }
 
 .capeHint {
@@ -636,10 +640,6 @@
   .defaultGrid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
-
-  .demoBanner {
-    right: 24px;
-  }
 }
 
 @media (max-width: 980px) {
@@ -655,11 +655,6 @@
 
   .modelBox {
     height: 300px;
-  }
-
-  .demoBanner {
-    left: 14px;
-    right: 14px;
   }
 }
 

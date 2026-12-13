@@ -9,8 +9,9 @@ import {
   Download,
   ExternalLink,
   Search,
-  Plus,
+  SlidersHorizontal,
 } from 'lucide-react'
+import { Popover } from 'radix-ui'
 import type {
   ContentProjectSummary,
   ContentProviderId,
@@ -31,19 +32,31 @@ import {
 } from '../api/queries'
 import { useAppStore } from '../stores/app-store'
 import type { BreadcrumbSegment } from '../stores/app-store'
+import { resolveActiveInstance, useDebouncedValue } from '../utils/launcher-helpers'
 import { ContentInstallDialog } from '../components/ContentInstallDialog/ContentInstallDialog'
-import { RightSidebar } from '../components/RightSidebar/RightSidebar'
+import { GlassSwitch } from '../components/GlassSwitch/GlassSwitch'
 import styles from './Browse.module.css'
+
+const MODRINTH_CATEGORIES: { id: string; labelKey?: MessageKey }[] = [
+  { id: 'Optimization', labelKey: 'rightSidebar.cat.optimization' },
+  { id: 'Utility' },
+  { id: 'Technology', labelKey: 'rightSidebar.cat.technology' },
+  { id: 'Magic', labelKey: 'rightSidebar.cat.magic' },
+  { id: 'Adventure', labelKey: 'rightSidebar.cat.adventure' },
+  { id: 'Decoration' },
+  { id: 'Equipment' },
+  { id: 'Worldgen' },
+]
 
 const SEARCH_DEBOUNCE_MS = 300
 const PROJECT_VERSIONS_PER_PAGE = 10
 
 const CATEGORY_TABS: { id: ContentType; labelKey: MessageKey }[] = [
-  { id: 'modpack', labelKey: 'browse.tab.modpack' },
   { id: 'mod', labelKey: 'browse.tab.mod' },
+  { id: 'modpack', labelKey: 'browse.tab.modpack' },
   { id: 'resourcepack', labelKey: 'browse.tab.resourcepack' },
-  { id: 'datapack', labelKey: 'browse.tab.datapack' },
   { id: 'shader', labelKey: 'browse.tab.shader' },
+  { id: 'datapack', labelKey: 'browse.tab.datapack' },
   { id: 'world', labelKey: 'browse.tab.world' },
 ]
 
@@ -86,15 +99,6 @@ const TYPE_LABEL_KEY: Record<ContentType, MessageKey> = {
   datapack: 'browse.tab.datapack',
   shader: 'browse.tab.shader',
   world: 'browse.tab.world',
-}
-
-function useDebouncedValue<T>(value: T, delayMs: number): T {
-  const [debounced, setDebounced] = useState(value)
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebounced(value), delayMs)
-    return () => window.clearTimeout(timer)
-  }, [delayMs, value])
-  return debounced
 }
 
 function formatCount(value: number): string {
@@ -248,17 +252,22 @@ export function Browse(): ReactNode {
   const setBreadcrumb = useAppStore((state) => state.setBreadcrumb)
 
   const [searchParams] = useSearchParams()
-  const tabParam = searchParams.get('tab') as ContentType | null
+  const tabParam = (searchParams.get('tab') ?? searchParams.get('type')) as ContentType | null
   const validTab =
-    tabParam && CATEGORY_TABS.some((tab) => tab.id === tabParam) ? tabParam : 'modpack'
+    tabParam && CATEGORY_TABS.some((tab) => tab.id === tabParam) ? tabParam : 'mod'
 
   const [provider, setProvider] = useState<ContentProviderId>('modrinth')
   const [activeTab, setActiveTab] = useState<ContentType>(validTab)
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [hoveredRowKey, setHoveredRowKey] = useState<string | null>(null)
 
   useEffect(() => {
     if (tabParam && CATEGORY_TABS.some((tab) => tab.id === tabParam)) {
       setActiveTab(tabParam)
+      setActiveProject(null)
+      setActiveVersion(null)
       setCategories([])
+      setPage(1)
     }
   }, [tabParam])
   const [text, setText] = useState('')
@@ -287,7 +296,7 @@ export function Browse(): ReactNode {
   const selectedInstanceId = useAppStore((state) => state.selectedInstanceId)
   const setSelectedInstance = useAppStore((state) => state.setSelectedInstance)
   const instance = useMemo(
-    () => instances.find((i) => i.id === selectedInstanceId) ?? instances[0] ?? null,
+    () => resolveActiveInstance(instances, selectedInstanceId),
     [instances, selectedInstanceId],
   )
 
@@ -367,7 +376,7 @@ export function Browse(): ReactNode {
 
   const compatibility = useMemo(() => {
     const sortVersions = (values: string[]): string[] =>
-      [...values].sort((a, b) => compareMinecraftVersions(b, a))
+      [...values].sort((a, b) => compareMinecraftVersions(a, b))
     if (projectDetail) {
       return {
         gameVersions: sortVersions(projectDetail.gameVersions),
@@ -391,17 +400,8 @@ export function Browse(): ReactNode {
   const latestPublished = allVersions[0]?.publishedAt ?? null
 
   useEffect(() => {
-    setPage(1)
-  }, [provider, activeTab, sort, debouncedText, pageSize, categories, instance?.id])
-
-  useEffect(() => {
     setVersionPage(1)
   }, [channel, gameVersion, activeProject?.id])
-
-  useEffect(() => {
-    setChannel('all')
-    setGameVersion('all')
-  }, [activeProject?.id])
 
   useEffect(() => {
     if (!activeProject) {
@@ -431,6 +431,7 @@ export function Browse(): ReactNode {
   }, [activeProject, activeVersion, setBreadcrumb, t])
 
   const toggleCategory = (category: string): void => {
+    setPage(1)
     setCategories((prev) =>
       prev.includes(category) ? prev.filter((entry) => entry !== category) : [...prev, category],
     )
@@ -440,6 +441,9 @@ export function Browse(): ReactNode {
     setActiveProject(project)
     setActiveVersion(null)
     setProjectTab('description')
+    setChannel('all')
+    setGameVersion('all')
+    setVersionPage(1)
   }
 
   const isInstalled = (project: ContentProjectSummary): boolean =>
@@ -458,6 +462,18 @@ export function Browse(): ReactNode {
         <div className={styles.notice} data-testid="browse-world-needs-curseforge">
           <h2>{t('browse.worldNeedsCurseforge')}</h2>
           <p>{t('browse.worldNeedsCurseforgeHint')}</p>
+          {curseForgeReady ? (
+            <button
+              type="button"
+              className={styles.primaryButton}
+              onClick={() => {
+                setProvider('curseforge')
+                setPage(1)
+              }}
+            >
+              {t('browse.useCurseforge')}
+            </button>
+          ) : null}
         </div>
       )
     }
@@ -524,6 +540,8 @@ export function Browse(): ReactNode {
   }
 
   const activeTabLabel = t(CATEGORY_TABS.find((tab) => tab.id === activeTab)?.labelKey ?? 'browse.tab.mod')
+  const activeFilterCount =
+    categories.length + (hideInstalled ? 1 : 0) + (pageSize !== 20 ? 1 : 0)
 
   return (
     <div className={styles.page} data-testid="browse-screen">
@@ -531,220 +549,335 @@ export function Browse(): ReactNode {
         <div className={styles.mainContent}>
           {!activeProject ? (
             <>
-              <div className={styles.topRow}>
-                <div className={styles.tabs} role="tablist" aria-label={t('browse.contentTypeAria')}>
-                  {CATEGORY_TABS.map((tab) => {
-                    const isActive = activeTab === tab.id
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={isActive}
-                        data-testid={`browse-tab-${tab.id}`}
-                        className={`${styles.tab} ${isActive ? styles.tabActive : ''}`}
-                        onClick={() => {
-                          setActiveTab(tab.id)
-                          setCategories([])
-                        }}
-                      >
-                        {t(tab.labelKey)}
-                      </button>
-                    )
-                  })}
-                </div>
+              <header className={styles.pageHeader}>
+                <h1 className={styles.pageTitle}>{activeTabLabel}</h1>
+                <p className={styles.pageSubtitle}>
+                  {instance && !isModpack
+                    ? t('browse.targetSubtitle', { name: instance.name })
+                    : t('browse.modpackSubtitle')}
+                </p>
+              </header>
 
-                <div className={styles.providerPills} role="group" aria-label={t('browse.contentProviderAria')}>
-                  {(['modrinth', 'curseforge'] as ContentProviderId[]).map((id) => (
+              <div className={styles.tabs} role="tablist" aria-label={t('browse.contentTypeAria')}>
+                {CATEGORY_TABS.map((tab) => {
+                  const isActive = activeTab === tab.id
+                  return (
                     <button
-                      key={id}
+                      key={tab.id}
                       type="button"
-                      data-testid={`browse-provider-${id}`}
-                      aria-pressed={provider === id}
-                      className={`${styles.providerBtn} ${provider === id ? styles.providerBtnActive : ''}`}
-                      onClick={() => setProvider(id)}
+                      role="tab"
+                      aria-selected={isActive}
+                      data-testid={`browse-tab-${tab.id}`}
+                      className={`${styles.tab} ${isActive ? styles.tabActive : ''}`}
+                      onClick={() => {
+                        setActiveTab(tab.id)
+                        setCategories([])
+                        setPage(1)
+                      }}
                     >
-                      {PROVIDER_LABEL[id]}
+                      {t(tab.labelKey)}
                     </button>
-                  ))}
-                </div>
+                  )
+                })}
               </div>
 
-              <div className={styles.searchBarWrapper}>
-                <Search size={15} className={styles.searchIcon} aria-hidden />
-                <input
-                  type="text"
-                  className={styles.searchBarInput}
-                  placeholder={t('browse.searchTypePlaceholder', { noun: activeTabLabel.toLowerCase() })}
-                  value={text}
-                  disabled={Boolean(isBlocked)}
-                  onChange={(event) => setText(event.target.value)}
-                  data-testid="browse-search-input"
-                  aria-label={t('browse.searchContentAria')}
-                />
-              </div>
+              <section className={styles.panel}>
+                <div className={styles.panelTopToolbar}>
+                  <div className={styles.searchBarWrapper}>
+                    <Search size={15} className={styles.searchIcon} aria-hidden />
+                    <input
+                      type="text"
+                      className={styles.searchBarInput}
+                      placeholder={t('browse.searchTypePlaceholder', {
+                        noun: activeTabLabel.toLowerCase(),
+                      })}
+                      value={text}
+                      disabled={Boolean(isBlocked)}
+                      onChange={(event) => {
+                        setText(event.target.value)
+                        setPage(1)
+                      }}
+                      data-testid="browse-search-input"
+                      aria-label={t('browse.searchContentAria')}
+                    />
+                  </div>
 
-              <div className={styles.controlBar}>
-                <div className={styles.controlBarLeft}>
-                  {!isModpack && instances.length > 0 ? (
-                    <label className={styles.controlLabel}>
-                      <span>{t('browse.target')}</span>
+                  <div className={styles.toolbarRight}>
+                    <label className={styles.sortPill}>
+                      <span className={styles.sortLabel}>{t('browse.sortLabel')}</span>
                       <select
                         className={styles.select}
-                        value={instance?.id ?? ''}
-                        onChange={(event) => setSelectedInstance(event.target.value)}
-                        data-testid="browse-target-instance"
+                        value={sort}
+                        onChange={(event) => {
+                          setSort(event.target.value as ContentSort)
+                          setPage(1)
+                        }}
                       >
-                        {instances.map((inst) => (
-                          <option key={inst.id} value={inst.id}>
-                            {inst.name} ({inst.minecraftVersion} · {inst.loader.type})
+                        {SORT_OPTIONS.map((option) => (
+                          <option key={option.id} value={option.id}>
+                            {t(option.labelKey)}
                           </option>
                         ))}
                       </select>
                     </label>
-                  ) : null}
 
-                  <label className={styles.controlLabel}>
-                    <span>{t('browse.sortLabel')}</span>
-                    <select
-                      className={styles.select}
-                      value={sort}
-                      onChange={(event) => setSort(event.target.value as ContentSort)}
-                    >
-                      {SORT_OPTIONS.map((option) => (
-                        <option key={option.id} value={option.id}>
-                          {t(option.labelKey)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className={styles.controlLabel}>
-                    <span>{t('browse.viewLabel')}</span>
-                    <select
-                      className={styles.select}
-                      value={pageSize}
-                      onChange={(event) => setPageSize(Number(event.target.value))}
-                    >
-                      {PAGE_SIZES.map((size) => (
-                        <option key={size} value={size}>
-                          {size}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                {pager(page, totalPages, setPage)}
-              </div>
-
-              {renderNotice() ?? (
-                <>
-                  {searchResults.isLoading || searchResults.isPlaceholderData ? (
-                    <div className={styles.rows} aria-busy="true" aria-label={t('browse.loadingResults')}>
-                      {Array.from({ length: 5 }, (_, index) => (
-                        <div key={index} className={styles.skeletonRow} />
-                      ))}
-                    </div>
-                  ) : searchResults.isError ? (
-                    <div className={styles.notice}>
-                      <h2>{t('browse.searchFailed')}</h2>
-                      <p>{t('browse.searchFailedHint')}</p>
-                      <button
-                        type="button"
-                        className={styles.primaryButton}
-                        onClick={() => void searchResults.refetch()}
-                      >
-                        {t('common.retry')}
-                      </button>
-                    </div>
-                  ) : items.length === 0 ? (
-                    <div className={styles.notice}>
-                      <h2>{t('browse.noResultsForTab', { noun: activeTabLabel.toLowerCase() })}</h2>
-                      <p>
-                        {categories.length > 0 || text.trim()
-                          ? t('browse.tryAnotherKeyword')
-                          : t('browse.nothingMatches')}
-                      </p>
-                      {categories.length > 0 ? (
+                    <Popover.Root open={filtersOpen} onOpenChange={setFiltersOpen}>
+                      <Popover.Trigger asChild>
                         <button
                           type="button"
-                          className={styles.secondaryButton}
-                          onClick={() => setCategories([])}
+                          className={`${styles.filtersBtn} ${activeFilterCount > 0 ? styles.filtersBtnActive : ''}`}
                         >
-                          {t('browse.clearCategoryFilters')}
+                          <SlidersHorizontal size={14} aria-hidden />
+                          <span>{t('browse.filters')}</span>
+                          {activeFilterCount > 0 ? (
+                            <span className={styles.filterBadge}>{activeFilterCount}</span>
+                          ) : null}
                         </button>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <div className={styles.rows} data-testid="browse-results">
-                      {items.map((item) => {
-                        const installed = isInstalled(item)
-                        const blocked = needsInstance(item)
-                        return (
-                          <article key={`${item.provider}-${item.id}`} className={styles.row}>
-                            <button
-                              type="button"
-                              className={styles.rowSurface}
-                              onClick={() => openProject(item)}
-                              aria-label={t('browse.openProjectAria', { title: item.title })}
+                      </Popover.Trigger>
+                      <Popover.Portal>
+                        <Popover.Content
+                          className={styles.filterPopover}
+                          side="bottom"
+                          align="end"
+                          sideOffset={8}
+                        >
+                          {!isModpack && instances.length > 0 ? (
+                            <label className={styles.filterBlock}>
+                              <span>{t('browse.target')}</span>
+                              <select
+                                className={styles.selectFull}
+                                value={instance?.id ?? ''}
+                                onChange={(event) => {
+                                  setSelectedInstance(event.target.value)
+                                  setPage(1)
+                                }}
+                                data-testid="browse-target-instance"
+                              >
+                                {instances.map((inst) => (
+                                  <option key={inst.id} value={inst.id}>
+                                    {inst.name} ({inst.minecraftVersion} · {inst.loader.type})
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          ) : null}
+
+                          <label className={styles.filterBlock}>
+                            <span>{t('browse.viewLabel')}</span>
+                            <select
+                              className={styles.selectFull}
+                              value={pageSize}
+                              onChange={(event) => {
+                                setPageSize(Number(event.target.value))
+                                setPage(1)
+                              }}
+                            >
+                              {PAGE_SIZES.map((size) => (
+                                <option key={size} value={size}>
+                                  {size}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <div className={styles.filterToggleRow}>
+                            <span>{t('rightSidebar.hideInstalled')}</span>
+                            <GlassSwitch
+                              checked={hideInstalled}
+                              onCheckedChange={setHideInstalled}
+                              label={t('rightSidebar.hideInstalled')}
                             />
-                            <div className={styles.rowIcon}>
-                              {item.iconUrl ? (
-                                <img
-                                  src={item.iconUrl}
-                                  alt=""
-                                  width={56}
-                                  height={56}
-                                  loading="lazy"
-                                  decoding="async"
-                                />
-                              ) : (
-                                <span aria-hidden>{item.title.slice(0, 2).toUpperCase()}</span>
-                              )}
-                            </div>
+                          </div>
 
-                            <div className={styles.rowBody}>
-                              <div className={styles.rowTitleLine}>
-                                <h3 className={styles.rowTitle}>{item.title}</h3>
-                                <span className={styles.rowAuthor}>{t('browse.byAuthor', { author: item.slug })}</span>
-                              </div>
-                              <p className={styles.rowDescription}>{item.description}</p>
-                              <div className={styles.rowTags}>
-                                <span className={styles.tagMuted}>{t(TYPE_LABEL_KEY[item.type])}</span>
-                                <span className={styles.tagMuted}>{PROVIDER_LABEL[item.provider]}</span>
-                                {installed ? (
-                                  <span className={styles.tagInstalled}>
-                                    <Check size={11} aria-hidden /> {t('browse.installedBadge')}
-                                  </span>
-                                ) : null}
+                          {provider === 'modrinth' ? (
+                            <div className={styles.filterBlock}>
+                              <span>{t('rightSidebar.category')}</span>
+                              <div className={styles.filterCatChips}>
+                                {MODRINTH_CATEGORIES.map((category) => {
+                                  const checked = categories.includes(category.id)
+                                  return (
+                                    <button
+                                      key={category.id}
+                                      type="button"
+                                      className={`${styles.catChip} ${checked ? styles.catChipActive : ''}`}
+                                      onClick={() => toggleCategory(category.id)}
+                                    >
+                                      {category.labelKey ? t(category.labelKey) : category.id}
+                                    </button>
+                                  )
+                                })}
                               </div>
                             </div>
+                          ) : null}
+                        </Popover.Content>
+                      </Popover.Portal>
+                    </Popover.Root>
+                  </div>
+                </div>
 
-                            <div className={styles.rowActions}>
+                <div className={styles.providerRow}>
+                  <div
+                    className={styles.providerPills}
+                    role="group"
+                    aria-label={t('browse.contentProviderAria')}
+                  >
+                    {(['modrinth', 'curseforge'] as ContentProviderId[]).map((id) => (
+                      <button
+                        key={id}
+                        type="button"
+                        data-testid={`browse-provider-${id}`}
+                        aria-pressed={provider === id}
+                        className={`${styles.providerBtn} ${provider === id ? styles.providerBtnActive : ''}`}
+                        onClick={() => {
+                          setProvider(id)
+                          setPage(1)
+                        }}
+                      >
+                        {PROVIDER_LABEL[id]}
+                      </button>
+                    ))}
+                  </div>
+
+                  {pager(page, totalPages, setPage)}
+                </div>
+
+                {renderNotice() ?? (
+                  <>
+                    {searchResults.isLoading || searchResults.isPlaceholderData ? (
+                      <div
+                        className={styles.rows}
+                        aria-busy="true"
+                        aria-label={t('browse.loadingResults')}
+                      >
+                        {Array.from({ length: 6 }, (_, index) => (
+                          <div key={index} className={styles.skeletonRow} />
+                        ))}
+                      </div>
+                    ) : searchResults.isError ? (
+                      <div className={styles.notice}>
+                        <h2>{t('browse.searchFailed')}</h2>
+                        <p>{t('browse.searchFailedHint')}</p>
+                        <button
+                          type="button"
+                          className={styles.primaryButton}
+                          onClick={() => void searchResults.refetch()}
+                        >
+                          {t('common.retry')}
+                        </button>
+                      </div>
+                    ) : items.length === 0 ? (
+                      <div className={styles.notice}>
+                        <h2>
+                          {t('browse.noResultsForTab', { noun: activeTabLabel.toLowerCase() })}
+                        </h2>
+                        <p>
+                          {hideInstalled && allItems.length > 0
+                            ? t('rightSidebar.hideInstalled')
+                            : categories.length > 0 || text.trim()
+                              ? t('browse.tryAnotherKeyword')
+                              : t('browse.nothingMatches')}
+                        </p>
+                        {hideInstalled && allItems.length > 0 ? (
+                          <button
+                            type="button"
+                            className={styles.secondaryButton}
+                            onClick={() => setHideInstalled(false)}
+                          >
+                            {t('rightSidebar.hideInstalled')}
+                          </button>
+                        ) : categories.length > 0 ? (
+                          <button
+                            type="button"
+                            className={styles.secondaryButton}
+                            onClick={() => {
+                              setCategories([])
+                              setPage(1)
+                            }}
+                          >
+                            {t('browse.clearCategoryFilters')}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className={styles.rows} data-testid="browse-results">
+                        {items.map((item, idx) => {
+                          const installed = isInstalled(item)
+                          const blocked = needsInstance(item)
+                          const rowKey = `${item.provider}-${item.id}`
+                          const highlighted = hoveredRowKey ? hoveredRowKey === rowKey : idx === 0
+                          return (
+                            <article
+                              key={rowKey}
+                              className={`${styles.row} ${highlighted ? styles.rowHighlighted : ''}`}
+                              onMouseEnter={() => setHoveredRowKey(rowKey)}
+                              onMouseLeave={() => setHoveredRowKey(null)}
+                            >
                               <button
                                 type="button"
-                                className={styles.installButton}
-                                onClick={() => openInstallDialog(item)}
-                                disabled={blocked}
-                                title={blocked ? t('browse.createInstanceFirst') : undefined}
-                                data-testid="content-install-button"
-                              >
-                                <Plus size={13} strokeWidth={2.6} aria-hidden />
-                                <span>{installed ? t('browse.reinstall') : t('browse.install')}</span>
-                              </button>
-                              <span className={styles.rowStats}>
-                                <Download size={12} aria-hidden />
-                                {formatCount(item.downloads)}
-                              </span>
-                            </div>
-                          </article>
-                        )
-                      })}
-                    </div>
-                  )}
-                </>
-              )}
+                                className={styles.rowSurface}
+                                onClick={() => openProject(item)}
+                                aria-label={t('browse.openProjectAria', { title: item.title })}
+                              />
+                              <div className={styles.rowIcon}>
+                                {item.iconUrl ? (
+                                  <img
+                                    src={item.iconUrl}
+                                    alt=""
+                                    width={42}
+                                    height={42}
+                                    loading="lazy"
+                                    decoding="async"
+                                  />
+                                ) : (
+                                  <span aria-hidden>{item.title.slice(0, 2).toUpperCase()}</span>
+                                )}
+                              </div>
+
+                              <div className={styles.rowBody}>
+                                <div className={styles.rowTitleLine}>
+                                  <h3 className={styles.rowTitle}>{item.title}</h3>
+                                  <span className={styles.rowAuthor}>{item.slug}</span>
+                                </div>
+                                <p className={styles.rowDescription}>{item.description}</p>
+                              </div>
+
+                              <div className={styles.rowActions}>
+                                <span className={styles.rowStats}>
+                                  {formatCount(item.downloads)}
+                                </span>
+
+                                {installed ? (
+                                  <button
+                                    type="button"
+                                    className={styles.installedStatusBtn}
+                                    onClick={() => openInstallDialog(item)}
+                                    disabled={blocked}
+                                    data-testid="content-install-button"
+                                  >
+                                    <span className={styles.installedDot} aria-hidden />
+                                    <span>{t('browse.installedBadge')}</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className={styles.installButton}
+                                    onClick={() => openInstallDialog(item)}
+                                    disabled={blocked}
+                                    title={blocked ? t('browse.createInstanceFirst') : undefined}
+                                    data-testid="content-install-button"
+                                  >
+                                    <span>{t('browse.install')}</span>
+                                  </button>
+                                )}
+                              </div>
+                            </article>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
             </>
           ) : activeVersion ? (
             /* Detail versi (gambar 10) */
@@ -831,6 +964,18 @@ export function Browse(): ReactNode {
           ) : (
             /* Detail proyek (gambar 3 & 4) */
             <div className={styles.projectView}>
+              <button
+                type="button"
+                className={styles.backLink}
+                onClick={() => {
+                  setActiveVersion(null)
+                  setActiveProject(null)
+                }}
+              >
+                <ArrowLeft size={14} aria-hidden />
+                <span>{t('titlebar.back')}</span>
+              </button>
+
               <header className={styles.projectHero}>
                 <div className={styles.projectIcon}>
                   {activeProject.iconUrl ? (
@@ -927,6 +1072,21 @@ export function Browse(): ReactNode {
                       {projectDetail.categories.map((category) => (
                         <span key={category} className={styles.tagMuted}>
                           {category}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {compatibility.platforms.length > 0 || compatibility.gameVersions.length > 0 ? (
+                    <div className={styles.categoriesRow}>
+                      {compatibility.platforms.map((platform) => (
+                        <span key={platform} className={styles.tagMuted}>
+                          {platform}
+                        </span>
+                      ))}
+                      {compatibility.gameVersions.slice(0, 8).map((ver) => (
+                        <span key={ver} className={styles.tagMuted}>
+                          {ver}
                         </span>
                       ))}
                     </div>
@@ -1088,15 +1248,6 @@ export function Browse(): ReactNode {
             </div>
           )}
         </div>
-
-        <RightSidebar
-          mode={activeProject ? 'project' : 'browse'}
-          hideInstalled={hideInstalled}
-          onToggleHideInstalled={setHideInstalled}
-          selectedCategories={categories}
-          onSelectCategory={toggleCategory}
-          projectCompatibility={activeProject ? compatibility : undefined}
-        />
       </div>
 
       {installDialogItem && (instance || installDialogItem.type === 'modpack') ? (

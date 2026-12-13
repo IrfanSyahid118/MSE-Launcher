@@ -63,7 +63,7 @@
 }
 
 .primary {
-  color: var(--on-accent);
+  color: var(--on-play);
   background: var(--play-gradient);
   border: 1px solid var(--accent-border);
   box-shadow:
@@ -127,6 +127,13 @@
   box-shadow:
     inset 0 1px 0 var(--glass-highlight),
     0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+:global([data-transparency='reduced']) .ghost,
+:global([data-transparency='reduced']) .outline {
+  background: var(--surface-raised);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .danger {

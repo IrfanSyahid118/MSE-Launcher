@@ -119,6 +119,7 @@ export function Accounts(): ReactNode {
                         <GlassButton
                           size="sm"
                           variant="ghost"
+                          disabled={setActiveAccount.isPending || signOut.isPending}
                           onClick={() =>
                             setActiveAccount.mutate(account.id, {
                               onSuccess: () => {

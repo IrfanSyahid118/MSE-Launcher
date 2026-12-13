@@ -610,8 +610,11 @@ mod tests {
         });
         instances.update(inst.clone()).unwrap();
 
-        let service =
-            ContentService::new(paths, launcher_download::DownloadManager::new(1), instances);
+        let service = ContentService::new(
+            paths,
+            launcher_download::DownloadManager::new(1),
+            instances.clone(),
+        );
         assert!(service
             .toggle(
                 &inst.id,
@@ -628,6 +631,63 @@ mod tests {
             )
             .is_err());
         assert!(canary.exists(), "Canary outside mods/ must not be deleted!");
+        assert_eq!(
+            instances.get(&inst.id).unwrap().content.len(),
+            1,
+            "Failed remove must not mutate instances.json metadata"
+        );
+    }
+
+    #[test]
+    fn test_toggle_normalizes_already_disabled_filename() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = launcher_platform::DataPaths::new(temp.path());
+        let instances = launcher_storage::InstancesStore::new(paths.clone());
+        let mut inst = instances
+            .create(launcher_types::CreateInstanceRequest {
+                name: "ToggleNorm".into(),
+                minecraft_version: "1.20.4".into(),
+                loader: launcher_types::LoaderSpec {
+                    loader_type: launcher_types::LoaderType::Fabric,
+                    version: Some("0.15.0".into()),
+                },
+            })
+            .unwrap();
+
+        let mods_dir = paths
+            .instances_dir
+            .join(&inst.id)
+            .join("minecraft")
+            .join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        std::fs::write(mods_dir.join("demo.jar.disabled"), b"jar").unwrap();
+
+        inst.content.push(launcher_types::InstanceContentEntry {
+            provider: launcher_types::ContentProviderId::Modrinth,
+            project_id: "demo-mod".into(),
+            version_id: "v1".into(),
+            content_type: ContentType::Mod,
+            file_name: "demo.jar.disabled".into(),
+            sha1: String::new(),
+            world_folder: None,
+            disabled: Some(true),
+        });
+        instances.update(inst.clone()).unwrap();
+
+        let service =
+            ContentService::new(paths, launcher_download::DownloadManager::new(1), instances);
+        let enabled = service
+            .toggle(
+                &inst.id,
+                launcher_types::ContentProviderId::Modrinth,
+                "demo-mod",
+                true,
+            )
+            .unwrap();
+        assert!(mods_dir.join("demo.jar").exists());
+        assert!(!mods_dir.join("demo.jar.disabled").exists());
+        assert!(!mods_dir.join("demo.jar.disabled.disabled").exists());
+        assert_eq!(enabled.content[0].disabled, Some(false));
     }
 
     #[test]

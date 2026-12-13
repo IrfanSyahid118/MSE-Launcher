@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 1.0.x (Beta) | Yes |
-| < 1.0.0 | No |
+| 1.2.x (Beta) | Yes |
+| < 1.2.0 | No |
 
 ## Reporting a Vulnerability
 
@@ -29,3 +29,8 @@ Please include steps to reproduce, affected platforms (Windows x64 / Linux x64),
 - **Custom JVM Arguments:** `custom_jvm_args` in global and instance settings are checked against a blocklist (`-javaagent`, `-agentlib`, `-agentpath`, `OnError`, `OnOutOfMemoryError`, remote JMX) and a safe-flag allowlist before spawning the JVM.
 - **Path Confinement & Archives:** Archive extraction, instance management, world saves, asset downloads, and log access enforce canonical boundary checks, disallow path traversal, reserved Windows device names, and symlinks/NTFS junctions escaping the data root (`launcher-security`).
 - **HTTPS Transport:** External network requests require HTTPS in release builds and reject HTTPS-to-HTTP downgrade redirects.
+
+### Release & Auto-Updater Verification Boundary
+- **Manifest & Checksum Verification:** The built-in updater fetches `latest.json` (and fallback release checksum assets such as `SHA256SUMS.txt`) exclusively over HTTPS from `https://github.com/IrfanSyahid118/MSE-Launcher/releases/...`, validates filenames and HTTPS download URLs against the official repository release prefix, and verifies every downloaded binary/installer against its expected 64-character SHA-256 digest before staging or execution.
+- **Platform Install Behavior:** In-app replacement/installation is supported for Windows (`*_x64-setup.exe`, `*_Portable.exe`) and Linux AppImage (`*_amd64.AppImage`). System packages (`.deb`) and tarballs (`.tar.gz`) require manual download and installation from GitHub Releases.
+- **Code Signing & Manifest Signatures (Current Limitation):** Cryptographic manifest signatures (e.g., minisign/Ed25519 pubkey) and OS-level binary code signing (Windows Authenticode / Linux GPG package signing) are **not yet enabled**. Trust currently relies on GitHub HTTPS transport security, repository release permissions, and SHA-256 verification. Users downloading manually should verify file hashes against `SHA256SUMS.txt` on the official release page.

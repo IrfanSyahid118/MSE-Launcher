@@ -88,7 +88,16 @@ pub fn quarantine_corrupt_file(path: &Path) -> Result<Option<PathBuf>, LauncherE
     let timestamp = Utc::now().format("%Y%m%dT%H%M%S%9fZ").to_string();
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let corrupt_name = format!("{}.corrupt-{}-{}", file_name, timestamp, &nonce[..8]);
+    let mut name_end = file_name.len().min(180);
+    while name_end > 0 && !file_name.is_char_boundary(name_end) {
+        name_end -= 1;
+    }
+    let corrupt_name = format!(
+        "{}.corrupt-{}-{}",
+        &file_name[..name_end],
+        timestamp,
+        &nonce[..8]
+    );
     let corrupt_path = path.with_file_name(corrupt_name);
 
     fs::rename(path, &corrupt_path).map_err(|e| {
@@ -127,8 +136,8 @@ pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Lau
         )));
     }
 
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
         Err(e) => {
             return Err(LauncherErrorPayload::internal(format!(
                 "Gagal membaca berkas {:?}: {}",
@@ -137,7 +146,7 @@ pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Lau
         }
     };
 
-    match serde_json::from_str::<T>(&content) {
+    match serde_json::from_slice::<T>(&bytes) {
         Ok(val) => Ok(Some(val)),
         Err(e) => {
             tracing::warn!(
@@ -206,5 +215,21 @@ mod tests {
             atomic_parent_dir(Path::new("dir/config.json")),
             Path::new("dir")
         );
+    }
+
+    #[test]
+    fn test_read_json_file_quarantines_invalid_utf8_bytes() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("broken_utf8.json");
+        fs::write(&file_path, [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
+
+        let res: Option<DummyData> = read_json_file(&file_path).expect("quarantine should succeed");
+        assert_eq!(res, None);
+        assert!(!file_path.exists());
+        let quarantined = fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(quarantined);
     }
 }

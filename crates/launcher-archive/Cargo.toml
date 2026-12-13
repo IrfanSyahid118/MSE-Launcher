@@ -9,8 +9,6 @@ repository.workspace = true
 launcher-types = { path = "../launcher-types" }
 launcher-security = { path = "../launcher-security" }
 zip = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
 dunce = { workspace = true }
 uuid = { workspace = true }
 

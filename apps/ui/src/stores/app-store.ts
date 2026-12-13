@@ -3,6 +3,17 @@ import type { LauncherErrorData, LogLine, ProgressEvent } from '@mc/shared'
 
 export type ToastTone = 'info' | 'error'
 
+export type SettingsSectionId =
+  | 'general'
+  | 'appearance'
+  | 'accounts'
+  | 'updates'
+  | 'game'
+  | 'network'
+  | 'storage'
+  | 'cleaner'
+  | 'about'
+
 export interface ToastItem {
   id: number
   message: string
@@ -58,11 +69,11 @@ function pruneEarlyBuffer(now: number): void {
 
 export function bufferTaskProgress(taskId: string, progress: ProgressEvent): void {
   const now = Date.now()
-  pruneEarlyBuffer(now)
   const existing = earlyTaskBuffer.get(taskId)
   if (existing) {
     earlyTaskBuffer.delete(taskId)
   }
+  pruneEarlyBuffer(now)
   const logs = appendProgressLog(existing?.logs, progress.detail ?? progress.stage)
   earlyTaskBuffer.set(taskId, {
     ...existing,
@@ -74,8 +85,11 @@ export function bufferTaskProgress(taskId: string, progress: ProgressEvent): voi
 
 export function bufferTaskDone(taskId: string, result: unknown): void {
   const now = Date.now()
-  pruneEarlyBuffer(now)
   const existing = earlyTaskBuffer.get(taskId)
+  if (existing) {
+    earlyTaskBuffer.delete(taskId)
+  }
+  pruneEarlyBuffer(now)
   earlyTaskBuffer.set(taskId, {
     logs: existing?.logs ?? [],
     ...existing,
@@ -86,8 +100,11 @@ export function bufferTaskDone(taskId: string, result: unknown): void {
 
 export function bufferTaskError(taskId: string, error: LauncherErrorData): void {
   const now = Date.now()
-  pruneEarlyBuffer(now)
   const existing = earlyTaskBuffer.get(taskId)
+  if (existing) {
+    earlyTaskBuffer.delete(taskId)
+  }
+  pruneEarlyBuffer(now)
   earlyTaskBuffer.set(taskId, {
     logs: existing?.logs ?? [],
     ...existing,
@@ -100,6 +117,9 @@ export function consumeBufferedTaskEvent(taskId: string): BufferedTaskEvent | un
   const entry = earlyTaskBuffer.get(taskId)
   if (!entry) return undefined
   earlyTaskBuffer.delete(taskId)
+  if (Date.now() - entry.updatedAt > EARLY_EVENT_TTL_MS) {
+    return undefined
+  }
   return entry
 }
 
@@ -128,8 +148,14 @@ interface AppState {
   selectedSkinType: SkinType | null
   /** Pilihan tipe sumber skin per akun (`account.id -> SkinType`). */
   accountSkinTypes: Record<string, SkinType>
-  /** Skin kustom per akun (`account.id -> data URL`) sebelum sinkronisasi server selesai. */
+  /** Skin kustom per akun (`account.id -> data URL`), dipertahankan lintas muat ulang. */
   customSkinsByAccount: Record<string, string>
+  /** Varian model lengan asli profil Mojang per akun (`classic` | `slim`). */
+  mojangVariantsByAccount: Record<string, 'classic' | 'slim'>
+  /** Varian model lengan skin kustom unggahan per cakupan akun/tamu (`classic` | `slim`). */
+  customVariantsByAccount: Record<string, 'classic' | 'slim'>
+  /** Varian model lengan pilihan pengguna untuk preset bawaan (`steve` | `alex`) per akun/tamu. */
+  presetVariantsByAccount: Record<string, Partial<Record<'steve' | 'alex', 'classic' | 'slim'>>>
   /**
    * Model lengan karakter: `false` = klasik (4 px), `true` = slim (3 px).
    * Terpisah dari tekstur skin, karena tekstur yang sama bisa dipakai
@@ -146,6 +172,10 @@ interface AppState {
   launchProgress: ProgressEvent | null
   launchLogs: string[]
   cleanupTaskId: string | null
+  cleanupStarting: boolean
+  updateTaskId: string | null
+  updateProgress: ProgressEvent | null
+  updateErrorMsg: string | null
   isGameRunning: boolean
   consoleLines: LogLine[]
   launcherLogs: LogLine[]
@@ -155,7 +185,18 @@ interface AppState {
   installJobs: InstallJob[]
   /** Jejak halaman mendalam (mis. Discover modpacks > proyek > versi). */
   breadcrumb: BreadcrumbSegment[] | null
+  /** Status modal Settings overlay & section aktif. */
+  settingsOpen: boolean
+  settingsSection: SettingsSectionId
+  /** Status drawer sidebar kiri (untuk pin/keyboard toggle selain hover). */
+  sidebarExpanded: boolean
+  /** Status Command Palette (dibuka dari Search Ctrl K di topbar). */
+  commandPaletteOpen: boolean
   setBreadcrumb: (trail: BreadcrumbSegment[] | null) => void
+  openSettingsModal: (section?: SettingsSectionId) => void
+  closeSettingsModal: () => void
+  setSidebarExpanded: (expanded: boolean) => void
+  setCommandPaletteOpen: (open: boolean) => void
   upsertInstallJob: (job: InstallJob) => void
   removeInstallJob: (taskId: string) => void
   setSelectedInstance: (instanceId: string | null) => void
@@ -163,6 +204,14 @@ interface AppState {
   setSelectedSkinType: (type: SkinType | null) => void
   setAccountSkinType: (accountId: string, type: SkinType | null) => void
   setAccountCustomSkin: (accountId: string, url: string | null) => void
+  setMojangVariant: (accountId: string, variant: 'classic' | 'slim' | null) => void
+  setCustomVariant: (accountId: string, variant: 'classic' | 'slim' | null) => void
+  setPresetVariant: (
+    scopeId: string,
+    preset: 'steve' | 'alex',
+    variant: 'classic' | 'slim',
+  ) => void
+  clearAccountSkinState: (accountId: string) => void
   setSkinSlim: (slim: boolean) => void
   setCustomSkinUrl: (url: string | null) => void
   setLaunchInstanceId: (instanceId: string | null) => void
@@ -171,6 +220,10 @@ interface AppState {
   setLaunchProgress: (progress: ProgressEvent | null) => void
   restoreLaunchLogs: (logs: string[]) => void
   setCleanupTaskId: (taskId: string | null) => void
+  setCleanupStarting: (starting: boolean) => void
+  setUpdateTaskId: (taskId: string | null) => void
+  setUpdateProgress: (progress: ProgressEvent | null) => void
+  setUpdateErrorMsg: (msg: string | null) => void
   setIsGameRunning: (running: boolean) => void
   pushConsoleLines: (lines: LogLine[]) => void
   clearConsole: () => void
@@ -184,23 +237,28 @@ interface AppState {
 
 let nextToastId = 1
 
+function readLocalStorage(key: string): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage?.getItem(key) ?? null
+  } catch {
+    return null
+  }
+}
+
 const initialSkin: SkinModel =
-  typeof window !== 'undefined' && window.localStorage?.getItem('mc_selected_skin') === 'alex'
-    ? 'alex'
-    : 'steve'
+  readLocalStorage('mc_selected_skin') === 'alex' ? 'alex' : 'steve'
 
 const VALID_SKIN_TYPES = new Set<SkinType>(['steve', 'alex', 'microsoft', 'custom'])
 
 const initialSkinType: SkinType | null = (() => {
-  if (typeof window === 'undefined') return null
-  const raw = window.localStorage?.getItem('mc_selected_skin_type')
+  const raw = readLocalStorage('mc_selected_skin_type')
   return raw && VALID_SKIN_TYPES.has(raw as SkinType) ? (raw as SkinType) : null
 })()
 
 function loadAccountSkinTypes(): Record<string, SkinType> {
-  if (typeof window === 'undefined') return {}
   try {
-    const raw = window.localStorage?.getItem('mc_account_skin_types')
+    const raw = readLocalStorage('mc_account_skin_types')
     if (!raw) return {}
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
@@ -218,20 +276,96 @@ function loadAccountSkinTypes(): Record<string, SkinType> {
 
 const initialAccountSkinTypes: Record<string, SkinType> = loadAccountSkinTypes()
 
-const initialCustomSkin: string | null =
-  typeof window !== 'undefined' ? (window.localStorage?.getItem('mc_custom_skin') ?? null) : null
+function loadAccountVariants(storageKey: string): Record<string, 'classic' | 'slim'> {
+  try {
+    const raw = readLocalStorage(storageKey)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, 'classic' | 'slim'> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v === 'classic' || v === 'slim') {
+        out[k] = v
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
 
-const initialSkinSlim: boolean =
-  typeof window !== 'undefined'
-    ? window.localStorage?.getItem('mc_skin_slim') === 'true'
-    : false
+function loadPresetVariants(): Record<
+  string,
+  Partial<Record<'steve' | 'alex', 'classic' | 'slim'>>
+> {
+  try {
+    const raw = readLocalStorage('mc_preset_variants')
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, Partial<Record<'steve' | 'alex', 'classic' | 'slim'>>> = {}
+    for (const [scopeId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+      const entry = value as Record<string, unknown>
+      const next: Partial<Record<'steve' | 'alex', 'classic' | 'slim'>> = {}
+      if (entry.steve === 'classic' || entry.steve === 'slim') {
+        next.steve = entry.steve
+      }
+      if (entry.alex === 'classic' || entry.alex === 'slim') {
+        next.alex = entry.alex
+      }
+      if (next.steve || next.alex) {
+        out[scopeId] = next
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function loadCustomSkinsByAccount(): Record<string, string> {
+  try {
+    const raw = readLocalStorage('mc_custom_skins_by_account')
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim().length > 0) {
+        out[k] = v
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export const GUEST_SKIN_SCOPE = '__guest__'
+
+export function getSkinScopeId(accountId?: string | null): string {
+  return accountId && accountId.trim().length > 0 ? accountId : GUEST_SKIN_SCOPE
+}
+
+const initialCustomSkinsByAccount = loadCustomSkinsByAccount()
+const initialMojangVariants = loadAccountVariants('mc_mojang_variants')
+const initialCustomVariants = loadAccountVariants('mc_custom_variants')
+const initialPresetVariants = loadPresetVariants()
+
+const initialCustomSkin: string | null = readLocalStorage('mc_custom_skin')
+
+const initialSkinSlim: boolean = readLocalStorage('mc_skin_slim') === 'true'
 
 export const useAppStore = create<AppState>((set) => ({
   selectedInstanceId: null,
   selectedSkin: initialSkin,
   selectedSkinType: initialSkinType,
   accountSkinTypes: initialAccountSkinTypes,
-  customSkinsByAccount: {},
+  customSkinsByAccount: initialCustomSkinsByAccount,
+  mojangVariantsByAccount: initialMojangVariants,
+  customVariantsByAccount: initialCustomVariants,
+  presetVariantsByAccount: initialPresetVariants,
   skinSlim: initialSkinSlim,
   customSkinUrl: initialCustomSkin,
   launchInstanceId: null,
@@ -240,15 +374,38 @@ export const useAppStore = create<AppState>((set) => ({
   launchProgress: null,
   launchLogs: [],
   cleanupTaskId: null,
+  cleanupStarting: false,
+  updateTaskId: null,
+  updateProgress: null,
+  updateErrorMsg: null,
   isGameRunning: false,
   consoleLines: [],
   launcherLogs: [],
   lastLaunchError: null,
   toasts: [],
   breadcrumb: null,
+  settingsOpen: false,
+  settingsSection: 'general',
+  sidebarExpanded: false,
+  commandPaletteOpen: false,
   installJobs: [],
   setBreadcrumb: (trail) => {
     set({ breadcrumb: trail })
+  },
+  openSettingsModal: (section) => {
+    set((state) => ({
+      settingsOpen: true,
+      settingsSection: section ?? state.settingsSection,
+    }))
+  },
+  closeSettingsModal: () => {
+    set({ settingsOpen: false })
+  },
+  setSidebarExpanded: (expanded) => {
+    set({ sidebarExpanded: expanded })
+  },
+  setCommandPaletteOpen: (open) => {
+    set({ commandPaletteOpen: open })
   },
   upsertInstallJob: (job) => {
     set((state) => {
@@ -320,7 +477,97 @@ export const useAppStore = create<AppState>((set) => ({
       } else {
         delete next[accountId]
       }
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('mc_custom_skins_by_account', JSON.stringify(next))
+        } catch {
+        }
+      }
       return { customSkinsByAccount: next }
+    })
+  },
+  setMojangVariant: (accountId, variant) => {
+    set((state) => {
+      const next = { ...state.mojangVariantsByAccount }
+      if (variant) {
+        next[accountId] = variant
+      } else {
+        delete next[accountId]
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('mc_mojang_variants', JSON.stringify(next))
+        } catch {
+        }
+      }
+      return { mojangVariantsByAccount: next }
+    })
+  },
+  setCustomVariant: (accountId, variant) => {
+    set((state) => {
+      const next = { ...state.customVariantsByAccount }
+      if (variant) {
+        next[accountId] = variant
+      } else {
+        delete next[accountId]
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('mc_custom_variants', JSON.stringify(next))
+        } catch {
+        }
+      }
+      return { customVariantsByAccount: next }
+    })
+  },
+  setPresetVariant: (scopeId, preset, variant) => {
+    set((state) => {
+      const next = {
+        ...state.presetVariantsByAccount,
+        [scopeId]: {
+          ...state.presetVariantsByAccount[scopeId],
+          [preset]: variant,
+        },
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('mc_preset_variants', JSON.stringify(next))
+        } catch {
+        }
+      }
+      return { presetVariantsByAccount: next }
+    })
+  },
+  clearAccountSkinState: (accountId) => {
+    if (!accountId) return
+    set((state) => {
+      const nextAccountSkinTypes = { ...state.accountSkinTypes }
+      delete nextAccountSkinTypes[accountId]
+      const nextCustomSkins = { ...state.customSkinsByAccount }
+      delete nextCustomSkins[accountId]
+      const nextMojangVariants = { ...state.mojangVariantsByAccount }
+      delete nextMojangVariants[accountId]
+      const nextCustomVariants = { ...state.customVariantsByAccount }
+      delete nextCustomVariants[accountId]
+      const nextPresetVariants = { ...state.presetVariantsByAccount }
+      delete nextPresetVariants[accountId]
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('mc_account_skin_types', JSON.stringify(nextAccountSkinTypes))
+          window.localStorage.setItem('mc_custom_skins_by_account', JSON.stringify(nextCustomSkins))
+          window.localStorage.setItem('mc_mojang_variants', JSON.stringify(nextMojangVariants))
+          window.localStorage.setItem('mc_custom_variants', JSON.stringify(nextCustomVariants))
+          window.localStorage.setItem('mc_preset_variants', JSON.stringify(nextPresetVariants))
+        } catch {
+        }
+      }
+      return {
+        accountSkinTypes: nextAccountSkinTypes,
+        customSkinsByAccount: nextCustomSkins,
+        mojangVariantsByAccount: nextMojangVariants,
+        customVariantsByAccount: nextCustomVariants,
+        presetVariantsByAccount: nextPresetVariants,
+      }
     })
   },
   setSkinSlim: (slim) => {
@@ -365,6 +612,14 @@ export const useAppStore = create<AppState>((set) => ({
       launchLogs: logs.length > 0 ? logs.slice(-MAX_PROGRESS_LOG_LINES) : state.launchLogs,
     })),
   setCleanupTaskId: (taskId) => set({ cleanupTaskId: taskId }),
+  setCleanupStarting: (cleanupStarting) => set({ cleanupStarting }),
+  setUpdateTaskId: (taskId) =>
+    set((state) => ({
+      updateTaskId: taskId,
+      updateProgress: taskId === null ? null : state.updateProgress,
+    })),
+  setUpdateProgress: (progress) => set({ updateProgress: progress }),
+  setUpdateErrorMsg: (msg) => set({ updateErrorMsg: msg }),
   setIsGameRunning: (isGameRunning) => set({ isGameRunning }),
   pushConsoleLines: (lines) => {
     if (lines.length === 0) return
@@ -391,9 +646,10 @@ export const useAppStore = create<AppState>((set) => ({
   clearLauncherLogs: () => set({ launcherLogs: [] }),
   setLastLaunchError: (err) => set({ lastLaunchError: err }),
   pushToast: (message, tone = 'info') => {
-    set((state) => ({
-      toasts: [...state.toasts, { id: nextToastId++, message, tone }],
-    }))
+    set((state) => {
+      const next = [...state.toasts, { id: nextToastId++, message, tone }]
+      return { toasts: next.length > 8 ? next.slice(-8) : next }
+    })
   },
   dismissToast: (id) => {
     set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) }))

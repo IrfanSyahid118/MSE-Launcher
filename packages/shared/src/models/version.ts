@@ -26,27 +26,77 @@ export interface LoaderGameSupport {
   neoforge: string[] | null
 }
 
+interface ParsedMcVersion {
+  isSnapshot: boolean
+  nums: number[]
+  preRank: number // 0 = release, 1 = rc, 2 = pre, 3 = snapshot/other
+  preNum: number
+  raw: string
+}
+
+function parseMcVersion(version: string): ParsedMcVersion {
+  const trimmed = version.trim()
+  const snap = /^(\d{2})w(\d{2})([a-z])$/i.exec(trimmed)
+  if (snap) {
+    const year = 2000 + Number.parseInt(snap[1] ?? '0', 10)
+    const week = Number.parseInt(snap[2] ?? '0', 10)
+    const letter = (snap[3] ?? 'a').toLowerCase().charCodeAt(0) - 96
+    // Approximate release major for Mojang year-week snapshots (1.13 = 18w07a+).
+    if (year < 2018 || (year === 2018 && week < 7)) {
+      return { isSnapshot: true, nums: [1, 12, week, letter], preRank: 3, preNum: 0, raw: trimmed }
+    }
+    return { isSnapshot: true, nums: [1, 13, year, week, letter], preRank: 3, preNum: 0, raw: trimmed }
+  }
+
+  const [core = '', qualifier = ''] = trimmed.split('-', 2)
+  const nums = core.split('.').map((part) => {
+    const n = Number.parseInt(part, 10)
+    return Number.isNaN(n) ? 0 : n
+  })
+
+  if (!qualifier) {
+    return { isSnapshot: false, nums, preRank: 0, preNum: 0, raw: trimmed }
+  }
+  const rcMatch = /^rc(\d+)$/i.exec(qualifier)
+  if (rcMatch) {
+    return { isSnapshot: false, nums, preRank: 1, preNum: Number.parseInt(rcMatch[1] ?? '0', 10), raw: trimmed }
+  }
+  const preMatch = /^pre(\d+)$/i.exec(qualifier)
+  if (preMatch) {
+    return { isSnapshot: false, nums, preRank: 2, preNum: Number.parseInt(preMatch[1] ?? '0', 10), raw: trimmed }
+  }
+  return { isSnapshot: false, nums, preRank: 3, preNum: 0, raw: trimmed }
+}
+
 /** Bandingkan dua versi (Minecraft, mod, atau modpack) secara numerik per segmen, terbaru lebih dulu. */
 export function compareMinecraftVersions(left: string, right: string): number {
-  const leftParts = left.split(/[.+-]/)
-  const rightParts = right.split(/[.+-]/)
-  const length = Math.max(leftParts.length, rightParts.length)
+  const l = parseMcVersion(left)
+  const r = parseMcVersion(right)
+  const length = Math.max(l.nums.length, r.nums.length)
   for (let i = 0; i < length; i++) {
-    const l = Number.parseInt(leftParts[i] ?? '0', 10)
-    const r = Number.parseInt(rightParts[i] ?? '0', 10)
-    const lNum = Number.isNaN(l) ? 0 : l
-    const rNum = Number.isNaN(r) ? 0 : r
+    const lNum = l.nums[i] ?? 0
+    const rNum = r.nums[i] ?? 0
     if (lNum !== rNum) {
       return rNum - lNum
     }
   }
-  return right.localeCompare(left)
+  if (l.preRank !== r.preRank) {
+    return l.preRank - r.preRank
+  }
+  if (l.preNum !== r.preNum) {
+    return r.preNum - l.preNum
+  }
+  return r.raw.localeCompare(l.raw)
 }
 
-/** Apakah versi Minecraft ini mendukung Datapack (diperkenalkan di 1.13). */
+/** Apakah versi Minecraft ini mendukung Datapack (diperkenalkan di 1.13 / 18w01a+). */
 export function supportsDatapacks(minecraftVersion: string): boolean {
   if (!minecraftVersion) return false
-  return compareMinecraftVersions(minecraftVersion, '1.13') <= 0
+  const parsed = parseMcVersion(minecraftVersion)
+  if (parsed.isSnapshot) {
+    return (parsed.nums[1] ?? 0) >= 13
+  }
+  return (parsed.nums[0] ?? 0) > 1 || ((parsed.nums[0] ?? 0) === 1 && (parsed.nums[1] ?? 0) >= 13)
 }
 
 /**

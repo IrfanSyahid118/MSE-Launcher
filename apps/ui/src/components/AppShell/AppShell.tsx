@@ -30,8 +30,19 @@ import styles from './AppShell.module.css'
 const CommandPalette = lazy(() =>
   import('../CommandPalette/CommandPalette').then((m) => ({ default: m.CommandPalette })),
 )
-const Settings = lazy(() =>
-  import('../../screens/Settings').then((m) => ({ default: m.Settings })),
+const SettingsModal = lazy(() =>
+  import('../SettingsModal/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+)
+
+function SettingsRouteRedirect(): ReactNode {
+  const openSettingsModal = useAppStore((state) => state.openSettingsModal)
+  useEffect(() => {
+    openSettingsModal('general')
+  }, [openSettingsModal])
+  return <Navigate to="/" replace />
+}
+const Servers = lazy(() =>
+  import('../../screens/Servers').then((m) => ({ default: m.Servers })),
 )
 const Console = lazy(() =>
   import('../../screens/Console').then((m) => ({ default: m.Console })),
@@ -92,6 +103,7 @@ function ShellLayout(): ReactNode {
       ]
     }
     if (path.startsWith('/instances')) return [{ label: t('nav.instances') }]
+    if (path.startsWith('/servers')) return [{ label: t('nav.servers') }]
     if (path.startsWith('/settings')) return [{ label: t('nav.settings') }]
     if (path.startsWith('/accounts')) return [{ label: t('nav.accounts') }]
     if (path.startsWith('/skins')) return [{ label: t('nav.skins') }]
@@ -110,6 +122,14 @@ function ShellLayout(): ReactNode {
     let menuAnnounced = false
     let realmsNoted = false
     const instanceRefreshedTasks = new Set<string>()
+    const exitedLaunchTaskIds = new Set<string>()
+    const rememberExitedLaunchTask = (taskId: string): void => {
+      if (exitedLaunchTaskIds.size >= 16) {
+        const oldest = exitedLaunchTaskIds.values().next().value
+        if (oldest) exitedLaunchTaskIds.delete(oldest)
+      }
+      exitedLaunchTaskIds.add(taskId)
+    }
     const systemLine = (line: string): LogLine => ({
       stream: 'system',
       line,
@@ -120,6 +140,13 @@ function ShellLayout(): ReactNode {
       const state = useAppStore.getState()
       if (state.launchTaskId === taskId) {
         setLaunchProgress(progress)
+        return
+      }
+      if (state.updateTaskId === taskId) {
+        state.setUpdateProgress(progress)
+        return
+      }
+      if (exitedLaunchTaskIds.has(taskId)) {
         return
       }
       const job = state.installJobs.find((entry) => entry.taskId === taskId)
@@ -138,11 +165,21 @@ function ShellLayout(): ReactNode {
     const offDone = window.launcher.on('task:done', ({ taskId, result }) => {
       const state = useAppStore.getState()
       if (state.cleanupTaskId === taskId) {
-        handleCleanupTaskDone(result, tRef.current)
+        handleCleanupTaskDone(result, tRef.current, queryClient)
+        return
+      }
+      if (state.updateTaskId === taskId) {
+        state.setUpdateTaskId(null)
+        state.setUpdateProgress(null)
         return
       }
       if (state.launchTaskId === taskId) {
         handleLaunchTaskDone(queryClient)
+        return
+      }
+      if (exitedLaunchTaskIds.has(taskId)) {
+        exitedLaunchTaskIds.delete(taskId)
+        void queryClient.invalidateQueries({ queryKey: queryKeys.instances })
         return
       }
       const job = state.installJobs.find((entry) => entry.taskId === taskId)
@@ -150,6 +187,8 @@ function ShellLayout(): ReactNode {
         instanceRefreshedTasks.delete(taskId)
         void queryClient.invalidateQueries({ queryKey: queryKeys.instances })
         void queryClient.invalidateQueries({ queryKey: ['content'] })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.storageOverview })
+        void queryClient.invalidateQueries({ queryKey: ['cleaner', 'scan'] })
         pushToast(tRef.current('browse.installDone', { title: job.title }))
         removeInstallJob(taskId)
         void result
@@ -168,8 +207,19 @@ function ShellLayout(): ReactNode {
         pushToast(error.message, 'error')
         return
       }
+      if (state.updateTaskId === taskId) {
+        state.setUpdateTaskId(null)
+        state.setUpdateProgress(null)
+        state.setUpdateErrorMsg(error.message)
+        pushToast(error.message, 'error')
+        return
+      }
       if (state.launchTaskId === taskId) {
         handleLaunchTaskError(error)
+        return
+      }
+      if (exitedLaunchTaskIds.has(taskId)) {
+        exitedLaunchTaskIds.delete(taskId)
         return
       }
       const job = state.installJobs.find((entry) => entry.taskId === taskId)
@@ -244,9 +294,13 @@ function ShellLayout(): ReactNode {
       pushConsoleLines(combined)
     })
     const offExit = window.launcher.on('game:exit', ({ instanceId, code }) => {
-      const activeLaunchId = useAppStore.getState().launchInstanceId
+      const store = useAppStore.getState()
+      const activeLaunchId = store.launchInstanceId
       if (activeLaunchId !== null && instanceId !== activeLaunchId) {
         return
+      }
+      if (store.launchTaskId) {
+        rememberExitedLaunchTask(store.launchTaskId)
       }
       flushDeferredLogs()
       menuAnnounced = false
@@ -284,9 +338,9 @@ function ShellLayout(): ReactNode {
   return (
     <HintProvider>
       <div className={styles.shell} data-testid="app-shell">
-        <GlassSidebar />
-        <div className={styles.frame}>
-          <TitleBar trail={trail} account={account} loading={isLoading} />
+        <TitleBar trail={trail} account={account} loading={isLoading} />
+        <div className={styles.workspace}>
+          <GlassSidebar />
           <main className={styles.content}>
             <AnimatePresence mode="wait" initial={false}>
               <motion.div
@@ -306,10 +360,11 @@ function ShellLayout(): ReactNode {
                     <Route path="/instances" element={<Instances />} />
                     <Route path="/instances/:id" element={<InstanceDetail />} />
                     <Route path="/browse" element={<Browse />} />
+                    <Route path="/servers" element={<Servers />} />
                     <Route path="/skins" element={<SkinSelector />} />
                     <Route path="/screenshots" element={<Screenshots />} />
                     <Route path="/accounts" element={<Accounts />} />
-                    <Route path="/settings" element={<Settings />} />
+                    <Route path="/settings" element={<SettingsRouteRedirect />} />
                     <Route path="/console" element={<Console />} />
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>
@@ -320,6 +375,9 @@ function ShellLayout(): ReactNode {
         </div>
         <Toaster dismissLabel={t('common.dismiss')} />
         <InstallDock />
+        <Suspense fallback={null}>
+          <SettingsModal />
+        </Suspense>
         <Suspense fallback={null}>
           <CommandPalette />
         </Suspense>

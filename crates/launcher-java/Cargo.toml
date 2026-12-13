@@ -14,13 +14,15 @@ launcher-storage = { path = "../launcher-storage" }
 launcher-security = { path = "../launcher-security" }
 tokio = { workspace = true }
 regex = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha1 = { workspace = true }
+hex = { workspace = true }
 dunce = { workspace = true }
 
 [dev-dependencies]
+launcher-net = { path = "../launcher-net", features = ["test-http"] }
 tempfile = { workspace = true }
 
 [lints]

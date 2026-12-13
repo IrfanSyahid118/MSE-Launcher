@@ -100,48 +100,51 @@ PAsOcLJOQWtyRYmy2i+eeN2uuC2LrrPu70zyVKLQ9iATu/vnNxBBDEQs4XtO/tAxA1sFJZPM/Dc+zW2Q
 /Loj//MJWHnhSLJ6CFrB762dU1vj2Hz2r6kAsqSWGFsDQ5wuAZrOOJ7/2/FMe0DoUoYTQ5eDDjk0b1P1L\
 rx/kgRs/DsARP1+w9aPncWim0jFf8HcZDPP33COApAAAAABJRU5ErkJggg==";
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean = input.trim_matches(|c: char| c.is_whitespace() || c == '=');
-    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for &b in clean.as_bytes() {
-        let val = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
 pub fn get_default_skin_bytes(is_slim: bool) -> Vec<u8> {
     let b64 = if is_slim {
         OFFICIAL_ALEX_PNG_BASE64
     } else {
         OFFICIAL_STEVE_PNG_BASE64
     };
-    decode_base64(b64).unwrap_or_default()
+    launcher_security::decode_base64(b64).unwrap_or_default()
+}
+
+pub fn is_modern_pack_format_version(minecraft_version: &str) -> bool {
+    let clean = minecraft_version
+        .trim()
+        .split(['-', '+', ' '])
+        .next()
+        .unwrap_or("");
+    let mut parts = clean.split('.');
+    let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    major >= 26 || (major == 1 && (minor >= 22 || (minor == 21 && patch >= 9)))
 }
 
 pub fn build_skin_resourcepack(
     skin_png_bytes: &[u8],
     out_zip_path: &Path,
 ) -> Result<(), LauncherErrorPayload> {
+    build_skin_resourcepack_for_version(skin_png_bytes, out_zip_path, None)
+}
+
+pub fn build_skin_resourcepack_for_version(
+    skin_png_bytes: &[u8],
+    out_zip_path: &Path,
+    minecraft_version: Option<&str>,
+) -> Result<(), LauncherErrorPayload> {
+    if !skin_png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(LauncherErrorPayload::invalid_input(
+            "Data skin resource pack harus berupa PNG yang valid.",
+        ));
+    }
     let parent = out_zip_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     launcher_security::ensure_secure_dir(parent, false)?;
+    launcher_security::ensure_descendants_no_symlink(parent, out_zip_path)?;
 
     if let Ok(meta) = std::fs::symlink_metadata(out_zip_path) {
         if meta.file_type().is_symlink() {
@@ -160,13 +163,26 @@ pub fn build_skin_resourcepack(
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-        let mcmeta = r#"{
+        let modern_pack = minecraft_version.is_some_and(is_modern_pack_format_version);
+        let mcmeta = if modern_pack {
+            r#"{
+  "pack": {
+    "description": "Launcher Skin Resource Pack",
+    "min_format": [1, 0],
+    "max_format": [999, 0]
+  }
+}"#
+        } else {
+            r#"{
   "pack": {
     "pack_format": 15,
-    "supported_formats": {"min_inclusive": 1, "max_inclusive": 99},
+    "supported_formats": {"min_inclusive": 1, "max_inclusive": 999},
+    "min_format": [1, 0],
+    "max_format": [999, 0],
     "description": "Launcher Skin Resource Pack"
   }
-}"#;
+}"#
+        };
         zip.start_file("pack.mcmeta", options).map_err(|e| {
             LauncherErrorPayload::file_system(format!("Gagal menulis pack.mcmeta: {}", e))
         })?;
@@ -254,7 +270,8 @@ pub fn activate_resourcepack_in_options(
         String::new()
     };
 
-    let mut lines: Vec<String> = contents.lines().map(|s| s.to_string()).collect();
+    let clean_contents = contents.strip_prefix('\u{FEFF}').unwrap_or(&contents);
+    let mut lines: Vec<String> = clean_contents.lines().map(|s| s.to_string()).collect();
     let mut found = false;
 
     for line in &mut lines {
@@ -267,9 +284,7 @@ pub fn activate_resourcepack_in_options(
                     .filter(|(open, close)| open < close)
                 {
                     let inside = line[open_idx + 1..close_idx]
-                        .trim()
-                        .trim_end_matches(',')
-                        .trim();
+                        .trim_matches(|c: char| c == ',' || c.is_whitespace());
                     if inside.is_empty() {
                         *line = format!("resourcePacks:[{}]", pack_entry);
                     } else {
@@ -292,17 +307,15 @@ pub fn activate_resourcepack_in_options(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if let Some(grand) = parent.parent() {
-        let _ = grand;
-    }
-    std::fs::create_dir_all(parent)?;
+    launcher_security::ensure_secure_dir(parent, false).map_err(std::io::Error::other)?;
+    launcher_security::ensure_descendants_no_symlink(parent, options_path)
+        .map_err(std::io::Error::other)?;
     let tmp_path = parent.join(format!(".options.tmp-{}", uuid::Uuid::new_v4().simple()));
     {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut f = launcher_security::safe_create_new_file(&tmp_path, false)
+            .map_err(std::io::Error::other)?;
         if let Err(e) = f.write_all(payload.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
@@ -312,4 +325,54 @@ pub fn activate_resourcepack_in_options(
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        activate_resourcepack_in_options, build_skin_resourcepack_for_version,
+        get_default_skin_bytes, is_modern_pack_format_version,
+    };
+    use std::io::Read;
+
+    #[test]
+    fn test_modern_pack_format_version_detection_and_mcmeta() {
+        assert!(!is_modern_pack_format_version("1.20.4"));
+        assert!(!is_modern_pack_format_version("1.21.8"));
+        assert!(is_modern_pack_format_version("1.21.9"));
+        assert!(is_modern_pack_format_version("26.2"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pack_zip = tmp.path().join("SkinLoader-ResourcePack.zip");
+        let steve = get_default_skin_bytes(false);
+        build_skin_resourcepack_for_version(&steve, &pack_zip, Some("26.2")).unwrap();
+
+        let file = std::fs::File::open(&pack_zip).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut mcmeta = String::new();
+        archive
+            .by_name("pack.mcmeta")
+            .unwrap()
+            .read_to_string(&mut mcmeta)
+            .unwrap();
+        assert!(mcmeta.contains("\"min_format\": [1, 0]"));
+        assert!(mcmeta.contains("\"max_format\": [999, 0]"));
+        assert!(!mcmeta.contains("supported_formats"));
+    }
+
+    #[test]
+    fn test_activate_resourcepack_handles_utf8_bom_and_leading_comma() {
+        let tmp = tempfile::tempdir().unwrap();
+        let options_path = tmp.path().join("options.txt");
+        std::fs::write(
+            &options_path,
+            "\u{FEFF}resourcePacks:[,\"vanilla\"]\nfov:70\n",
+        )
+        .unwrap();
+
+        activate_resourcepack_in_options(&options_path, "Skin.zip").unwrap();
+        let updated = std::fs::read_to_string(&options_path).unwrap();
+        assert!(updated.contains("resourcePacks:[\"vanilla\",\"file/Skin.zip\"]"));
+        assert!(!updated.contains("[,"));
+    }
 }

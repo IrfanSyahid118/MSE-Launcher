@@ -36,9 +36,36 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify version alignment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $cargoMatch) { throw 'Could not parse version from Cargo.toml.' }
+          $cargoVersion = $cargoMatch.Matches[0].Groups[1].Value.Trim()
+          $numericBase = ($cargoVersion -split '-', 2)[0]
+          if ($numericBase -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Cargo.toml version '$cargoVersion' does not have a valid X.Y.Z numeric base."
+          }
+
+          foreach ($pkgPath in @('package.json', 'apps/ui/package.json', 'packages/shared/package.json')) {
+            $pkg = Get-Content -Raw $pkgPath | ConvertFrom-Json
+            if ($pkg.version -ne $cargoVersion) {
+              throw "$pkgPath version '$($pkg.version)' does not match Cargo.toml version '$cargoVersion'."
+            }
+          }
+
+          foreach ($tauriPath in @('src-tauri/tauri.conf.json', 'crates/launcher-installer/tauri.conf.json')) {
+            $tauriConf = Get-Content -Raw $tauriPath | ConvertFrom-Json
+            if ($tauriConf.version -ne $numericBase) {
+              throw "$tauriPath version '$($tauriConf.version)' does not match numeric base '$numericBase' of Cargo.toml version '$cargoVersion'."
+            }
+          }
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -46,10 +73,19 @@ jobs:
       - name: Typecheck TypeScript
         run: pnpm typecheck
 
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
       - name: Build Windows installers and binary
         env:
           MCLAUNCHER_DEFAULT_CF_PROXY: ${{ secrets.MCLAUNCHER_DEFAULT_CF_PROXY }}
-        run: pnpm build
+        run: pnpm exec tauri build --bundles msi
 
       - name: Build custom installer stub
         run: cargo build --release -p launcher-installer
@@ -141,7 +177,7 @@ jobs:
           )
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-windows
           path: release-assets/windows/
@@ -177,15 +213,51 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify version alignment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $cargoMatch) { throw 'Could not parse version from Cargo.toml.' }
+          $cargoVersion = $cargoMatch.Matches[0].Groups[1].Value.Trim()
+          $numericBase = ($cargoVersion -split '-', 2)[0]
+          if ($numericBase -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Cargo.toml version '$cargoVersion' does not have a valid X.Y.Z numeric base."
+          }
+
+          foreach ($pkgPath in @('package.json', 'apps/ui/package.json', 'packages/shared/package.json')) {
+            $pkg = Get-Content -Raw $pkgPath | ConvertFrom-Json
+            if ($pkg.version -ne $cargoVersion) {
+              throw "$pkgPath version '$($pkg.version)' does not match Cargo.toml version '$cargoVersion'."
+            }
+          }
+
+          foreach ($tauriPath in @('src-tauri/tauri.conf.json', 'crates/launcher-installer/tauri.conf.json')) {
+            $tauriConf = Get-Content -Raw $tauriPath | ConvertFrom-Json
+            if ($tauriConf.version -ne $numericBase) {
+              throw "$tauriPath version '$($tauriConf.version)' does not match numeric base '$numericBase' of Cargo.toml version '$cargoVersion'."
+            }
+          }
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck TypeScript
         run: pnpm typecheck
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
 
       - name: Build Ubuntu bundles and binary
         env:
@@ -196,15 +268,20 @@ jobs:
 
       - name: Stage Ubuntu release assets
         shell: pwsh
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
 
           $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $cargoVersion = $cargoMatch.Matches[0].Groups[1].Value.Trim()
 
-          $tag = '${{ github.ref_name }}'
-          if ('${{ github.ref }}' -notlike 'refs/tags/*') {
-            $inputTag = '${{ inputs.tag }}'
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_REF -notlike 'refs/tags/*') {
+            $inputTag = $env:INPUT_TAG
             if (-not [string]::IsNullOrWhiteSpace($inputTag)) {
               $tag = $inputTag.Trim()
             } else {
@@ -270,7 +347,7 @@ jobs:
           )
 
       - name: Upload Ubuntu artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-ubuntu
           path: release-assets/ubuntu/
@@ -288,13 +365,13 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-windows
           path: release-assets
 
       - name: Download Ubuntu artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-ubuntu
           path: release-assets
@@ -347,6 +424,20 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
+          $sumLines = Get-ChildItem -Path 'release-assets' -File |
+            Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+          $sumsPath = 'release-assets/SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            (($sumLines -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
           $isPrerelease = if ($tag -match '-(alpha|beta|rc)') { 'true' } else { 'false' }
           $files = @(Get-ChildItem -Path 'release-assets' -File | Select-Object -ExpandProperty FullName)
 
@@ -360,8 +451,13 @@ jobs:
             & gh release upload $tag @files --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
+            $releaseNotes = @"
+> **Windows SmartScreen note:** Release installers and portable binaries are currently unsigned. If Windows SmartScreen appears, click **More info -> Run anyway** and verify the file hash against \`SHA256SUMS.txt\`.
+
+"@
             $argsList = @('release', 'create', $tag) + $files + @(
               '--title', "$tag - MSE Launcher $releaseVersion",
+              '--notes', $releaseNotes,
               '--generate-notes'
             )
             if ($isPrerelease -eq 'true') {

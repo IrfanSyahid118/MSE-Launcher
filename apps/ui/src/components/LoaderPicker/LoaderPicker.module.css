@@ -89,6 +89,12 @@
     var(--glass-shadow);
 }
 
+:global([data-transparency='reduced']) .panel {
+  background: var(--surface-raised);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
 .option {
   display: flex;
   align-items: center;

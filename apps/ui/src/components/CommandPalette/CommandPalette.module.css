@@ -6,6 +6,6 @@
 .searchRow kbd { border: 1px solid var(--divider); border-radius: 5px; padding: 1px 5px; color: var(--text-tertiary); font-size: var(--text-xs); }
 .list { display: grid; gap: 4px; padding: 8px; }
 .item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 42px; padding: 0 10px; border-radius: var(--radius-sm); color: var(--text-secondary); text-align: left; }
-.item:hover, .item:focus-visible { background: var(--active-fill); color: var(--text-primary); outline: none; }
+.item:hover, .item:focus-visible, .item[aria-selected='true'] { background: var(--active-fill); color: var(--text-primary); outline: none; }
 .empty { padding: 18px 10px; color: var(--text-tertiary); font-size: var(--text-sm); text-align: center; }
 .footer { display: flex; align-items: center; gap: 6px; padding: 10px 16px; border-top: 1px solid var(--divider); color: var(--text-tertiary); font-size: var(--text-xs); }

@@ -94,11 +94,48 @@ pub fn validate_app_exe_name(name: &str) -> Result<(), PayloadError> {
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains(':')
-        || name.contains('\0')
+        || name.starts_with(' ')
+        || name.ends_with(' ')
+        || name.ends_with('.')
+        || name.chars().any(|c| {
+            c < ' '
+                || c == '\u{007f}'
+                || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
     {
+        return Err(PayloadError::InvalidLayout);
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_lowercase();
+    if matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    ) {
         return Err(PayloadError::InvalidLayout);
     }
     Ok(())
@@ -131,14 +168,20 @@ pub fn find_payload_offset(exe_path: &Path) -> Result<u64, PayloadError> {
 }
 
 pub fn read_payload_manifest(exe_path: &Path) -> Result<(u64, PayloadManifest), PayloadError> {
+    const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
     let offset = find_payload_offset(exe_path)?;
     let file = File::open(exe_path)?;
     let file_len = file.metadata()?.len();
     let reader = SubReader::new(file, offset, file_len - FOOTER_LEN)?;
     let mut archive = ZipArchive::new(reader)?;
-    let mut manifest_entry = archive.by_name("manifest.json")?;
+    let manifest_entry = archive.by_name("manifest.json")?;
     let mut buf = Vec::new();
-    manifest_entry.read_to_end(&mut buf)?;
+    manifest_entry
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(PayloadError::InvalidLayout);
+    }
     let manifest: PayloadManifest = serde_json::from_slice(&buf)?;
     Ok((offset, manifest))
 }
@@ -153,8 +196,16 @@ impl Drop for TempFileCleanup<'_> {
     }
 }
 
+fn suffixed_sibling_path(dest_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("payload");
+    dest_path.with_file_name(format!("{name}{suffix}"))
+}
+
 fn replace_dest_with_tmp(tmp_path: &Path, dest_path: &Path) -> io::Result<()> {
-    let backup_path = dest_path.with_extension("exe.bak");
+    let backup_path = suffixed_sibling_path(dest_path, ".bak");
     let had_existing = dest_path.exists();
     if had_existing {
         let _ = std::fs::remove_file(&backup_path);
@@ -196,7 +247,7 @@ pub fn extract_payload_app(
         std::fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = dest_path.with_extension("exe.tmp");
+    let tmp_path = suffixed_sibling_path(dest_path, ".tmp");
     let mut guard = TempFileCleanup(&tmp_path, false);
     {
         let mut out = File::create(&tmp_path)?;
@@ -219,12 +270,15 @@ pub fn copy_stub_without_payload(
     }
 
     let mut src = File::open(exe_path)?;
-    let tmp_path = dest_path.with_extension("exe.tmp");
+    let tmp_path = suffixed_sibling_path(dest_path, ".tmp");
     let mut guard = TempFileCleanup(&tmp_path, false);
     {
         let mut out = File::create(&tmp_path)?;
         let mut limited = io::Read::by_ref(&mut src).take(payload_offset);
-        io::copy(&mut limited, &mut out)?;
+        let copied = io::copy(&mut limited, &mut out)?;
+        if copied != payload_offset {
+            return Err(PayloadError::InvalidLayout);
+        }
         out.flush()?;
     }
 
@@ -298,6 +352,8 @@ mod tests {
         assert!(validate_app_exe_name("../evil.exe").is_err());
         assert!(validate_app_exe_name("sub/evil.exe").is_err());
         assert!(validate_app_exe_name("C:evil.exe").is_err());
+        assert!(validate_app_exe_name("CON.exe").is_err());
+        assert!(validate_app_exe_name("app.exe ").is_err());
         assert!(validate_app_exe_name("").is_err());
 
         let tmp = tempfile::tempdir().unwrap();
@@ -308,5 +364,11 @@ mod tests {
         assert!(reader.seek(SeekFrom::Start(u64::MAX)).is_err());
         assert!(reader.seek(SeekFrom::End(1)).is_err());
         assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 10);
+
+        let truncated_dest = tmp.path().join("truncated_uninstall.exe");
+        assert!(matches!(
+            copy_stub_without_payload(&setup_exe, 999_999, &truncated_dest),
+            Err(PayloadError::InvalidLayout)
+        ));
     }
 }

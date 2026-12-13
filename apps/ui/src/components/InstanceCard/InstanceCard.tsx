@@ -5,6 +5,7 @@ import type { Instance } from '@mc/shared'
 import { useI18n } from '../../i18n'
 import { InstanceIcon } from '../InstanceIcon/InstanceIcon'
 import { Spinner } from '../Spinner/Spinner'
+import { formatLoaderBadge } from '../../utils/launcher-helpers'
 import styles from './InstanceCard.module.css'
 
 export interface InstanceCardProps {
@@ -12,13 +13,7 @@ export interface InstanceCardProps {
   onLaunch(instance: Instance): void
   isLaunching?: boolean
   isRunning?: boolean
-}
-
-function loaderBadge(instance: Instance): string {
-  if (instance.loader.type === 'vanilla') return 'Vanilla'
-  return instance.loader.version
-    ? `${instance.loader.type.toUpperCase()} ${instance.loader.version}`
-    : instance.loader.type.toUpperCase()
+  disablePlay?: boolean
 }
 
 /**
@@ -30,10 +25,12 @@ export function InstanceCard({
   onLaunch,
   isLaunching,
   isRunning,
+  disablePlay = false,
 }: InstanceCardProps): ReactNode {
   const { t } = useI18n()
   const navigate = useNavigate()
   const isBusy = Boolean(isLaunching || isRunning)
+  const playDisabled = isBusy || disablePlay || !instance.minecraftVersion
   const playLabel = isRunning
     ? t('home.running')
     : isLaunching
@@ -59,7 +56,7 @@ export function InstanceCard({
           {instance.name}
         </h3>
         <p className={styles.subtitle}>
-          {loaderBadge(instance)} {instance.minecraftVersion}
+          {formatLoaderBadge(instance)} {instance.minecraftVersion}
         </p>
       </div>
 
@@ -76,9 +73,9 @@ export function InstanceCard({
         </button>
         <button
           type="button"
-          className={`${styles.actionButton} ${styles.playButton} ${isRunning ? styles.runningButton : ''}`}
+          className={`${styles.actionButton} ${isRunning ? styles.runningButton : ''}`}
           onClick={() => onLaunch(instance)}
-          disabled={isBusy}
+          disabled={playDisabled}
           aria-label={playLabel}
           title={playLabel}
         >

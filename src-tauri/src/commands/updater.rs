@@ -66,8 +66,12 @@ struct GitHubAsset {
 }
 
 pub fn detect_install_mode_for_path(exe_path: &Path) -> InstallMode {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return InstallMode::Portable;
+    }
     if let Some(name) = exe_path.file_name().and_then(|s| s.to_str()) {
-        if name.to_ascii_lowercase().contains("portable") {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("portable") || lower.ends_with(".appimage") {
             return InstallMode::Portable;
         }
     }
@@ -90,6 +94,17 @@ pub fn detect_install_mode_for_path(exe_path: &Path) -> InstallMode {
         || normalized.contains("\\appdata\\local\\programs\\")
     {
         return InstallMode::Installer;
+    }
+    #[cfg(not(windows))]
+    {
+        let posix = exe_path.to_string_lossy();
+        if posix.starts_with("/usr/")
+            || posix.starts_with("/opt/")
+            || posix.starts_with("/snap/")
+            || posix.starts_with("/var/lib/flatpak/")
+        {
+            return InstallMode::Installer;
+        }
     }
 
     InstallMode::Portable
@@ -191,6 +206,11 @@ pub fn validate_update_url(raw_url: &str) -> Result<url::Url, LauncherErrorPaylo
             "URL pembaruan wajib menggunakan protokol HTTPS.",
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(LauncherErrorPayload::invalid_input(
+            "URL pembaruan tidak boleh mengandung kredensial.",
+        ));
+    }
     let host = parsed
         .host_str()
         .map(|h| h.to_ascii_lowercase())
@@ -211,7 +231,7 @@ pub fn validate_update_url(raw_url: &str) -> Result<url::Url, LauncherErrorPaylo
     Ok(parsed)
 }
 
-fn current_platform_key() -> &'static str {
+pub fn current_platform_key() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows-x86_64"
     } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
@@ -220,6 +240,27 @@ fn current_platform_key() -> &'static str {
         "macos-x86_64"
     } else {
         "linux-x86_64"
+    }
+}
+
+pub fn can_auto_install_asset(install_mode: InstallMode, asset_name: Option<&str>) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = (install_mode, asset_name);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        if install_mode == InstallMode::Installer {
+            return false;
+        }
+        if let Some(name) = asset_name {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower.ends_with(".deb") || lower.ends_with(".rpm") || lower.ends_with(".tar.gz") {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -274,7 +315,14 @@ fn select_github_asset(assets: &[GitHubAsset], mode: InstallMode) -> Option<&Git
     }
     #[cfg(not(windows))]
     {
-        let _ = mode;
+        if mode == InstallMode::Portable {
+            if let Some(appimage) = assets
+                .iter()
+                .find(|asset| asset.name.to_ascii_lowercase().ends_with(".appimage"))
+            {
+                return Some(appimage);
+            }
+        }
         assets.iter().find(|asset| {
             let lower = asset.name.to_ascii_lowercase();
             lower.ends_with(".appimage")
@@ -319,18 +367,29 @@ fn parse_manifest_result(
     let update_available = is_newer_version(current_version, &latest_version)
         && download_url.is_some()
         && is_valid_sha256_hex(sha256.as_deref());
+    let can_auto_install = can_auto_install_asset(install_mode, asset_name.as_deref());
 
     Some(UpdateCheckResult {
         current_version: current_version.to_string(),
         latest_version,
         update_available,
         install_mode,
+        can_auto_install,
         asset_name,
         download_url,
         size_bytes,
         sha256,
         release_notes: manifest.notes,
     })
+}
+
+pub fn parse_manifest_json(
+    raw_json: &str,
+    current_version: &str,
+    install_mode: InstallMode,
+) -> Option<UpdateCheckResult> {
+    let manifest: LatestManifest = serde_json::from_str(raw_json).ok()?;
+    parse_manifest_result(manifest, current_version, install_mode)
 }
 
 async fn try_fetch_manifest_from_url(
@@ -349,8 +408,8 @@ async fn try_fetch_manifest_from_url(
     if !resp.status().is_success() {
         return None;
     }
-    let manifest: LatestManifest = resp.json().await.ok()?;
-    parse_manifest_result(manifest, current_version, install_mode)
+    let raw_json = resp.text().await.ok()?;
+    parse_manifest_json(&raw_json, current_version, install_mode)
 }
 
 async fn try_fetch_latest_manifest(
@@ -362,9 +421,12 @@ async fn try_fetch_latest_manifest(
 }
 
 fn select_release(releases: &[GitHubRelease]) -> Option<&GitHubRelease> {
-    let non_draft: Vec<&GitHubRelease> = releases.iter().filter(|r| !r.draft).collect();
+    let valid_releases: Vec<&GitHubRelease> = releases
+        .iter()
+        .filter(|r| !r.draft && parse_semver(&r.tag_name).is_some())
+        .collect();
     let mut best: Option<&GitHubRelease> = None;
-    for cand in non_draft {
+    for cand in valid_releases {
         best = match best {
             None => Some(cand),
             Some(cur) => {
@@ -410,9 +472,9 @@ fn parse_sha256_from_checksum_text(text: &str, asset_name: &str) -> Option<Strin
             return Some(lower_line);
         }
         // GNU sha256sum format: `<64-hex> [* ]<filename>`
-        let mut parts = line.split_whitespace();
-        if let (Some(hash_tok), Some(file_tok)) = (parts.next(), parts.next()) {
+        if let Some((hash_tok, rest)) = line.split_once(char::is_whitespace) {
             let clean_hash = hash_tok.trim().to_ascii_lowercase();
+            let file_tok = rest.trim_start();
             let clean_file = file_tok
                 .trim_start_matches('*')
                 .rsplit(['/', '\\'])
@@ -494,13 +556,16 @@ async fn build_release_fallback_result(
     let update_available = is_newer_version(current_version, &latest_version)
         && download_url.is_some()
         && is_valid_sha256_hex(sha256.as_deref());
+    let asset_name = asset.map(|a| a.name.clone());
+    let can_auto_install = can_auto_install_asset(install_mode, asset_name.as_deref());
 
     UpdateCheckResult {
         current_version: current_version.to_string(),
         latest_version,
         update_available,
         install_mode,
-        asset_name: asset.map(|a| a.name.clone()),
+        can_auto_install,
+        asset_name,
         download_url,
         size_bytes: asset.and_then(|a| a.size),
         sha256,
@@ -553,7 +618,9 @@ async fn try_fetch_any_verified_manifest(
     if let Some(manifest) =
         try_fetch_release_manifest_asset(http, release, current_version, install_mode).await
     {
-        return Some(manifest);
+        if manifest.download_url.is_some() && is_valid_sha256_hex(manifest.sha256.as_deref()) {
+            return Some(manifest);
+        }
     }
     let fallback =
         build_release_fallback_result(http, release, current_version, install_mode).await;
@@ -574,7 +641,11 @@ pub async fn updater_check(
 
     let latest_manifest = try_fetch_latest_manifest(&http, &current_version, install_mode).await;
     if let Some(ref manifest_res) = latest_manifest {
-        if manifest_res.update_available && manifest_res.download_url.is_some() {
+        if !manifest_res.update_available {
+            *state.verified_update.write().await = None;
+            return Ok(manifest_res.clone());
+        }
+        if manifest_res.download_url.is_some() {
             *state.verified_update.write().await = Some(manifest_res.clone());
             return Ok(manifest_res.clone());
         }
@@ -590,6 +661,10 @@ pub async fn updater_check(
     {
         Ok(r) => r,
         Err(e) => {
+            if let Some(manifest_res) = latest_manifest {
+                *state.verified_update.write().await = Some(manifest_res.clone());
+                return Ok(manifest_res);
+            }
             return Err(LauncherErrorPayload::network(format!(
                 "Gagal memeriksa pembaruan dari GitHub: {e}"
             )));
@@ -597,25 +672,25 @@ pub async fn updater_check(
     };
 
     let status = resp.status();
-    if status.as_u16() == 404 {
+    if !status.is_success() {
         if let Some(manifest_res) = latest_manifest {
             *state.verified_update.write().await = Some(manifest_res.clone());
             return Ok(manifest_res);
         }
-        return Ok(UpdateCheckResult {
-            current_version: current_version.clone(),
-            latest_version: current_version,
-            update_available: false,
-            install_mode,
-            asset_name: None,
-            download_url: None,
-            size_bytes: None,
-            sha256: None,
-            release_notes: None,
-        });
-    }
-
-    if !status.is_success() {
+        if status.as_u16() == 404 {
+            return Ok(UpdateCheckResult {
+                current_version: current_version.clone(),
+                latest_version: current_version,
+                update_available: false,
+                install_mode,
+                can_auto_install: can_auto_install_asset(install_mode, None),
+                asset_name: None,
+                download_url: None,
+                size_bytes: None,
+                sha256: None,
+                release_notes: None,
+            });
+        }
         return Err(LauncherErrorPayload::network(format!(
             "Pemeriksaan pembaruan GitHub gagal dengan status HTTP {status}."
         )));
@@ -635,6 +710,7 @@ pub async fn updater_check(
             latest_version: current_version,
             update_available: false,
             install_mode,
+            can_auto_install: can_auto_install_asset(install_mode, None),
             asset_name: None,
             download_url: None,
             size_bytes: None,
@@ -649,13 +725,20 @@ pub async fn updater_check(
         if manifest_res.release_notes.is_none() {
             manifest_res.release_notes = release.body.clone();
         }
-        *state.verified_update.write().await = Some(manifest_res.clone());
-        return Ok(manifest_res);
+        if manifest_res.download_url.is_some()
+            && is_valid_sha256_hex(manifest_res.sha256.as_deref())
+        {
+            *state.verified_update.write().await = Some(manifest_res.clone());
+            return Ok(manifest_res);
+        }
+        if !manifest_res.update_available {
+            return Ok(manifest_res);
+        }
     }
 
     let result =
         build_release_fallback_result(&http, release, &current_version, install_mode).await;
-    if result.sha256.is_some() {
+    if result.download_url.is_some() && is_valid_sha256_hex(result.sha256.as_deref()) {
         *state.verified_update.write().await = Some(result.clone());
     }
     Ok(result)
@@ -786,10 +869,10 @@ if ($moved -and (Test-Path -LiteralPath $env:MSE_UPDATE_DST)) {
 
 #[cfg(not(windows))]
 fn apply_downloaded_update(
-    _install_mode: InstallMode,
+    install_mode: InstallMode,
     destination: &Path,
-    _current_exe: Option<&Path>,
-    _can_replace_in_place: bool,
+    current_exe: Option<&Path>,
+    can_replace_in_place: bool,
 ) -> Result<(), LauncherErrorPayload> {
     let lower_name = destination
         .file_name()
@@ -813,6 +896,42 @@ fn apply_downloaded_update(
             let _ = std::fs::set_permissions(destination, perms);
         }
     }
+    if install_mode == InstallMode::Portable && can_replace_in_place {
+        if let Some(target_exe) = current_exe {
+            let pid = std::process::id().to_string();
+            let script = r#"
+i=0
+while [ "$i" -lt 80 ]; do
+  if ! kill -0 "$MSE_UPDATE_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25 2>/dev/null || sleep 1
+  i=$((i + 1))
+done
+if mv -f "$MSE_UPDATE_SRC" "$MSE_UPDATE_DST" && chmod 0755 "$MSE_UPDATE_DST"; then
+  nohup "$MSE_UPDATE_DST" >/dev/null 2>&1 &
+elif [ -e "$MSE_UPDATE_SRC" ]; then
+  nohup "$MSE_UPDATE_SRC" >/dev/null 2>&1 &
+fi
+"#;
+            let mut cmd = std::process::Command::new("sh");
+            cmd.env("MSE_UPDATE_PID", pid)
+                .env("MSE_UPDATE_SRC", destination)
+                .env("MSE_UPDATE_DST", target_exe)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .arg("-c")
+                .arg(script);
+            cmd.spawn().map_err(|e| {
+                LauncherErrorPayload::new(
+                    ErrorCode::LaunchFailed,
+                    format!("Gagal mengganti berkas portable pembaruan: {e}"),
+                )
+            })?;
+            return Ok(());
+        }
+    }
     std::process::Command::new(destination)
         .spawn()
         .map_err(|e| {
@@ -824,6 +943,17 @@ fn apply_downloaded_update(
     Ok(())
 }
 
+static UPDATE_INSTALL_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct UpdateInstallGuard;
+
+impl Drop for UpdateInstallGuard {
+    fn drop(&mut self) {
+        UPDATE_INSTALL_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 pub async fn updater_install(
     app: tauri::AppHandle,
@@ -833,6 +963,20 @@ pub async fn updater_install(
     sha256: Option<String>,
     size_bytes: Option<u64>,
 ) -> Result<serde_json::Value, LauncherErrorPayload> {
+    if UPDATE_INSTALL_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err(LauncherErrorPayload::invalid_input(
+            "Pembaruan launcher sedang berlangsung.",
+        ));
+    }
+    let mut install_guard = Some(UpdateInstallGuard);
     let requested_url = validate_update_url(&download_url)?;
     let requested_asset = validate_asset_filename(&asset_name)?;
     let install_mode = detect_current_install_mode();
@@ -897,9 +1041,18 @@ pub async fn updater_install(
     )?;
     let verified_size = verified.size_bytes;
 
+    if !can_auto_install_asset(install_mode, Some(&safe_asset_name)) {
+        return Err(LauncherErrorPayload::invalid_input(
+            "Pembaruan otomatis tidak tersedia untuk format paket ini. Unduh pembaruan secara manual dari GitHub Releases.",
+        ));
+    }
+
     let task_id = uuid::Uuid::new_v4().to_string();
     let staging_id = uuid::Uuid::new_v4().simple().to_string();
-    let current_exe = std::env::current_exe().ok();
+    let current_exe = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::current_exe().ok());
     let (destination, can_replace_in_place) = match install_mode {
         InstallMode::Installer => (
             state
@@ -911,9 +1064,20 @@ pub async fn updater_install(
                 .join(&safe_asset_name),
             false,
         ),
-        InstallMode::Portable => match current_exe.as_deref() {
+        InstallMode::Portable => match current_exe.clone() {
             Some(exe) => {
-                portable_staging_destination(exe, &state.paths, &safe_asset_name, &staging_id)
+                let paths_clone = state.paths.clone();
+                let asset_clone = safe_asset_name.clone();
+                let staging_clone = staging_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    portable_staging_destination(&exe, &paths_clone, &asset_clone, &staging_clone)
+                })
+                .await
+                .map_err(|e| {
+                    LauncherErrorPayload::internal(format!(
+                        "Gagal menyiapkan lokasi staging pembaruan: {e}"
+                    ))
+                })?
             }
             None => (
                 state
@@ -950,8 +1114,10 @@ pub async fn updater_install(
         }
     }
 
+    let moved_install_guard = install_guard.take();
     tokio::spawn(async move {
         let _guard = task_guard;
+        let _install_guard = moved_install_guard;
 
         let initial_total = verified_size.unwrap_or(1);
         let _ = app_clone.emit(
@@ -1208,5 +1374,40 @@ mod tests {
             Some(hash)
         );
         assert!(parse_sha256_from_checksum_text("invalid-checksum", asset).is_none());
+        let spaced_asset = "MSE Launcher_1.1.0_Portable.exe";
+        let spaced_line = format!("{hash}  {spaced_asset}\n");
+        assert_eq!(
+            parse_sha256_from_checksum_text(&spaced_line, spaced_asset).as_deref(),
+            Some(hash)
+        );
+    }
+
+    #[test]
+    fn test_validate_update_url_rejects_userinfo() {
+        assert!(validate_update_url(
+            "https://evil.com@github.com/IrfanSyahid118/MSE-Launcher/releases/download/v1.1.0/a.exe"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_select_release_skips_non_semver_tags() {
+        let non_semver = GitHubRelease {
+            tag_name: "nightly".to_string(),
+            draft: false,
+            prerelease: false,
+            body: None,
+            assets: vec![],
+        };
+        let valid_release = GitHubRelease {
+            tag_name: "v1.3.0".to_string(),
+            draft: false,
+            prerelease: false,
+            body: None,
+            assets: vec![],
+        };
+        let list = [non_semver, valid_release];
+        let picked = select_release(&list).expect("should skip non-semver tags");
+        assert_eq!(picked.tag_name, "v1.3.0");
     }
 }

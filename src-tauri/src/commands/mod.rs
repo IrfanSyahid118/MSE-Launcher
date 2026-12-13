@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod cleaner;
 pub mod content;
 pub mod downloads;
 pub mod instances;
@@ -15,6 +16,7 @@ pub mod updater;
 pub mod versions;
 
 pub use accounts::*;
+pub use cleaner::*;
 pub use content::*;
 pub use downloads::*;
 pub use instances::*;

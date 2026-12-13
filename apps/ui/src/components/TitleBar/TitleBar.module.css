@@ -4,253 +4,215 @@
   justify-content: space-between;
   gap: var(--space-4);
   height: var(--titlebar-height);
-  padding: 0 16px 0 16px;
-  padding-right: 152px; /* ruang tombol jendela native */
+  padding: 0 18px 0 14px;
   -webkit-app-region: drag;
   user-select: none;
   flex: none;
-  border-bottom: 1px solid var(--divider);
-  background: var(--bg-solid);
+  border-bottom: 1px solid var(--titlebar-border);
+  background: var(--titlebar-bg);
+  backdrop-filter: blur(14px) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(14px) saturate(var(--glass-saturation));
+  position: relative;
+  z-index: 40;
+}
+
+:global([data-transparency='reduced']) .titlebar {
+  background: var(--surface);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
-  overflow: hidden;
   -webkit-app-region: drag;
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex: none;
-  color: var(--text-primary);
-  -webkit-app-region: no-drag;
-}
-
-.brandIcon {
+.railToggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 38px;
+  height: 36px;
+  border-radius: 11px;
+  background: var(--nav-pill-bg);
+  border: 1px solid var(--nav-pill-border);
+  color: var(--text-secondary);
+  flex: none;
+  -webkit-app-region: no-drag;
 }
 
-.brandName {
-  font-size: 17px;
-  font-weight: 800;
-  letter-spacing: -0.03em;
+.railToggle:hover {
   color: var(--text-primary);
+  background: var(--hover-fill);
+  border-color: var(--border-strong);
 }
 
-.historyControls {
+.railToggleActive {
+  color: var(--color-brand-highlight);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.navPill {
   display: flex;
   align-items: center;
   gap: 2px;
-  margin-left: 4px;
+  height: 38px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: var(--nav-pill-bg);
+  border: 1px solid var(--nav-pill-border);
+  overflow-x: auto;
+  scrollbar-width: none;
   -webkit-app-region: no-drag;
 }
 
-.historyBtn {
+.navPill::-webkit-scrollbar {
+  display: none;
+}
+
+.navTab {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-pill);
-  color: var(--text-tertiary);
-  -webkit-app-region: no-drag;
-}
-
-.historyBtn:hover {
-  background: var(--hover-fill);
-  color: var(--text-primary);
-  scale: 1.1;
-}
-
-/* Jejak breadcrumb di dalam kapsul tipis, seperti aplikasi desktop Modrinth. */
-.trail {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: min(560px, 46vw);
-  padding: 4px 12px 4px 10px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-inset);
-  border: 1px solid var(--divider);
-  font-size: 12.5px;
-  overflow: hidden;
-  -webkit-app-region: no-drag;
-}
-
-.trailCaret {
-  width: 10px;
-  height: 10px;
-  color: var(--text-tertiary);
-  flex: none;
-}
-
-.trailItem {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 0 1 auto;
-}
-
-.trailSeparator {
-  color: var(--text-quaternary);
+  height: 100%;
+  padding: 0 13px;
   font-size: 13px;
-  line-height: 1;
-  flex: none;
-}
-
-.trailCurrent {
-  min-width: 0;
-  font-weight: 600;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.trailLink {
-  min-width: 0;
-  color: var(--text-secondary);
   font-weight: 500;
+  color: var(--text-tertiary);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
 }
 
-.trailLink:hover {
+.navTab:hover {
   color: var(--text-primary);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+}
+
+.navTabActive {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.navTabActive::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 3px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--color-brand-highlight);
+  box-shadow: 0 0 8px var(--accent-glow);
 }
 
 .right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex: none;
   -webkit-app-region: no-drag;
-}
-
-/* Pil loader instance aktif (Fabric 26.3 dst). */
-.loaderPill {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-raised);
-  border: 1px solid var(--divider);
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.loaderPillActive {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--text-primary);
-}
-
-.loaderMark {
-  width: 13px;
-  height: 13px;
-  color: var(--text-tertiary);
-  flex: none;
-}
-
-.loaderPillActive .loaderMark {
-  color: var(--color-brand-highlight);
-}
-
-.loaderText {
-  white-space: nowrap;
-}
-
-.loaderSpeed {
-  color: var(--text-tertiary);
-  font-weight: 500;
-}
-
-.downloadBadge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--color-brand-highlight);
 }
 
 .statusPill {
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
+  gap: 7px;
+  height: 32px;
   padding: 0 12px;
   border-radius: var(--radius-pill);
-  background: var(--surface-inset);
-  border: 1px solid var(--divider);
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--text-tertiary);
-}
-
-.statusPillActive {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
+  border: 1px solid var(--accent-border);
+  font-size: 12px;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
 .statusDot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: var(--text-quaternary);
-}
-
-.statusDotActive {
   background: var(--color-brand-highlight);
 }
 
 .statusText {
+  max-width: 120px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.searchTrigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 196px;
+  height: 36px;
+  padding: 0 10px 0 12px;
+  border-radius: var(--radius-pill);
+  background: var(--nav-pill-bg);
+  border: 1px solid var(--nav-pill-border);
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+}
+
+.searchTrigger:hover {
+  color: var(--text-secondary);
+  border-color: var(--border-strong);
+  background: var(--hover-fill);
+}
+
+.searchIcon {
+  flex: none;
+  color: var(--text-tertiary);
+}
+
+.searchPlaceholder {
+  flex: 1;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.searchKbd {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--surface-inset);
+  border: 1px solid var(--divider);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
 }
 
 .account {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 10px 3px 4px;
+  height: 36px;
+  padding: 3px 10px 3px 6px;
   border-radius: var(--radius-pill);
-  background: var(--surface-inset);
-  border: 1px solid var(--divider);
+  background: var(--nav-pill-bg);
+  border: 1px solid var(--nav-pill-border);
   color: var(--text-primary);
 }
 
 .account:hover {
   background: var(--hover-fill);
+  border-color: var(--border-strong);
 }
 
 .avatar {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
   background: transparent;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   color: var(--text-primary);
 }
@@ -264,22 +226,53 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  line-height: 1.1;
+  line-height: 1.15;
   min-width: 0;
 }
 
 .username {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
-  max-width: 120px;
+  max-width: 118px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .accountType {
-  font-size: 9.5px;
+  font-size: 10px;
   color: var(--text-tertiary);
+}
+
+.chevron {
+  color: var(--text-tertiary);
+  flex: none;
+}
+
+.mseLogo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--nav-pill-bg);
+  border: 1px solid var(--nav-pill-border);
+  flex: none;
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+}
+
+.mseLogo:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.mseLogo img {
+  display: block;
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
 }
 
 .loading {
@@ -287,15 +280,40 @@
   color: var(--text-tertiary);
 }
 
-@media (max-width: 1100px) {
-  .loaderPill,
-  .statusPill {
+@media (max-width: 1080px) {
+  .searchTrigger {
+    min-width: 132px;
+  }
+}
+
+@media (max-width: 900px) {
+  .searchPlaceholder,
+  .searchKbd,
+  .accountText,
+  .chevron {
     display: none;
+  }
+
+  .searchTrigger {
+    min-width: 36px;
+    width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .account {
+    padding: 3px 6px;
   }
 }
 
 @media (max-width: 720px) {
   .titlebar {
-    padding-right: 16px;
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  .navTab {
+    padding: 0 9px;
+    font-size: 12px;
   }
 }

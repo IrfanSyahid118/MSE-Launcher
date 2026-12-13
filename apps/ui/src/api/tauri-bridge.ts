@@ -15,7 +15,6 @@ const REQ_WRAPPED_CHANNELS = new Set([
   'accounts:updateSkin',
   'accounts:syncMinecraft',
   'accounts:setActiveCape',
-  'accounts:installSkinResourcePack',
   'content:search',
   'content:project',
   'content:versions',
@@ -28,8 +27,6 @@ const REQ_WRAPPED_CHANNELS = new Set([
   'servers:remove',
   'servers:edit',
   'servers:ping',
-  'integrations:setCurseForgeKey',
-  'integrations:setAzureClientId',
 ])
 
 interface TauriErrorPayload {
@@ -54,10 +51,10 @@ export function initTauriBridge(): void {
             if (channel === 'settings:set') {
               args = { patch: request }
             } else if (channel === 'auth:completeMicrosoft') {
-              const record = request as Record<string, unknown>
+              const { taskId, ...deviceCode } = request as Record<string, unknown>
               args = {
-                req: request,
-                ...(record.taskId !== undefined ? { taskId: record.taskId } : {}),
+                req: deviceCode,
+                ...(taskId !== undefined ? { taskId } : {}),
               }
             } else if (REQ_WRAPPED_CHANNELS.has(channel)) {
               args = { req: request }
@@ -77,7 +74,7 @@ export function initTauriBridge(): void {
             error: {
               code: tErr?.code ?? 'INTERNAL',
               message: tErr?.message ?? String(err),
-              retryable: tErr?.retryable ?? false,
+              ...(tErr?.retryable === undefined ? {} : { retryable: tErr.retryable }),
               details: tErr?.details,
             },
           }
@@ -94,7 +91,10 @@ export function initTauriBridge(): void {
           })
             .then((unlisten) => {
               if (disposed) {
-                unlisten()
+                try {
+                  unlisten()
+                } catch {
+                }
               } else {
                 unlistenFn = unlisten
               }
@@ -106,8 +106,12 @@ export function initTauriBridge(): void {
         return () => {
           disposed = true
           if (unlistenFn) {
-            unlistenFn()
+            const fn = unlistenFn
             unlistenFn = null
+            try {
+              fn()
+            } catch {
+            }
           }
         }
       },

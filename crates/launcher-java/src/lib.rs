@@ -11,11 +11,15 @@ use std::path::Path;
 #[derive(Clone)]
 pub struct JavaService {
     paths: DataPaths,
+    http: launcher_net::HttpClient,
 }
 
 impl JavaService {
     pub fn new(paths: DataPaths) -> Self {
-        Self { paths }
+        Self {
+            paths,
+            http: launcher_net::HttpClient::default(),
+        }
     }
 
     pub fn detect(&self) -> Vec<JavaInstallation> {
@@ -40,12 +44,11 @@ impl JavaService {
     where
         F: Fn(launcher_download::DownloadProgress) + Send + Sync + 'static,
     {
-        let http = launcher_net::HttpClient::default();
         manager::ensure_managed_java(
             &self.paths,
             major,
             component,
-            &http,
+            &self.http,
             downloader,
             progress_callback,
             cancelled,

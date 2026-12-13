@@ -4,35 +4,54 @@ import { useNavigate } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   Check,
-  ChevronDown,
-  ChevronUp,
-  Filter,
+  FolderOpen,
   MoreHorizontal,
+  MoreVertical,
+  Pencil,
   Play,
   Plus,
+  Puzzle,
   RefreshCw,
   Search,
+  Server,
   SlidersHorizontal,
+  Sparkles,
   Square,
+  Sun,
+  Terminal,
+  Trash2,
 } from 'lucide-react'
-import { Popover } from 'radix-ui'
-import type { Instance } from '@mc/shared'
+import { DropdownMenu, Popover } from 'radix-ui'
+import type {
+  ContentProviderId,
+  Instance,
+  InstanceContentEntry,
+  InstanceScreenshot,
+} from '@mc/shared'
 import { useI18n } from '../i18n'
 import {
   useActiveAccount,
+  useContentUpdates,
+  useContentWorlds,
+  useInstanceScreenshots,
+  useInstanceServers,
   useInstances,
   useJavaInstallations,
+  useRemoveContent,
   useSettings,
-  useVersions,
+  useToggleContent,
 } from '../api/queries'
+import { useLaunchInstance } from '../hooks/useLaunchInstance'
 import { useAppStore } from '../stores/app-store'
-import { InstanceCard } from '../components/InstanceCard/InstanceCard'
+import { formatLoaderBadge, resolveActiveInstance, screenshotSrc } from '../utils/launcher-helpers'
 import { InstanceIcon } from '../components/InstanceIcon/InstanceIcon'
+import { ContentEntryIcon } from '../components/ContentEntryIcon/ContentEntryIcon'
+import { ServerFavicon } from '../components/ServerFavicon/ServerFavicon'
 import { GlassButton } from '../components/GlassButton/GlassButton'
-import { RightSidebar } from '../components/RightSidebar/RightSidebar'
+import { GlassDialog } from '../components/GlassDialog/GlassDialog'
+import { GlassSwitch } from '../components/GlassSwitch/GlassSwitch'
 import { Spinner } from '../components/Spinner/Spinner'
 import { errorMessage, invoke } from '../api/launcher'
-import { registerLaunchTask } from '../api/task-registration'
 import styles from './Home.module.css'
 
 const CreateInstanceDialog = lazy(() =>
@@ -42,69 +61,41 @@ const CreateInstanceDialog = lazy(() =>
 )
 
 const EMPTY_INSTANCES: Instance[] = []
-
-type SortMode = 'recent' | 'name'
-type LoaderFilter = 'all' | 'vanilla' | 'fabric' | 'forge' | 'neoforge' | 'quilt'
-
-const SORT_MODES: SortMode[] = ['recent', 'name']
-const LOADER_FILTERS: LoaderFilter[] = ['all', 'vanilla', 'fabric', 'forge', 'neoforge', 'quilt']
-const LOADER_NAMES: Record<Exclude<LoaderFilter, 'all'>, string> = {
-  vanilla: 'Vanilla',
-  fabric: 'Fabric',
-  forge: 'Forge',
-  neoforge: 'NeoForge',
-  quilt: 'Quilt',
-}
-
-function loaderBadgeLabel(instance: Instance): string {
-  if (instance.loader.type === 'vanilla') {
-    return 'Vanilla'
-  }
-  return instance.loader.version
-    ? `${instance.loader.type.toUpperCase()} ${instance.loader.version}`
-    : instance.loader.type.toUpperCase()
-}
+type HomeTab = 'mods' | 'worlds' | 'servers' | 'resourcepacks' | 'shaders' | 'screenshots' | 'log'
 
 export function Home(): ReactNode {
   const { t, language } = useI18n()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const launchInFlightRef = useRef(false)
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
-  const versionsQuery = useVersions(createDialogOpen)
   const instancesQuery = useInstances()
   const javaQuery = useJavaInstallations()
   const settingsQuery = useSettings()
   const { account } = useActiveAccount()
+  const { launchInstance: startLaunchInstance } = useLaunchInstance({ account })
 
   const selectedInstanceId = useAppStore((state) => state.selectedInstanceId)
   const setSelectedInstance = useAppStore((state) => state.setSelectedInstance)
   const launchInstanceId = useAppStore((state) => state.launchInstanceId)
-  const setLaunchInstanceId = useAppStore((state) => state.setLaunchInstanceId)
-  const setLastLaunchInstanceId = useAppStore((state) => state.setLastLaunchInstanceId)
   const pushToast = useAppStore((state) => state.pushToast)
   const launchTaskId = useAppStore((state) => state.launchTaskId)
   const launchProgress = useAppStore((state) => state.launchProgress)
   const isGameRunning = useAppStore((state) => state.isGameRunning)
-  const setLaunchTaskId = useAppStore((state) => state.setLaunchTaskId)
-  const setLaunchProgress = useAppStore((state) => state.setLaunchProgress)
+  const consoleLines = useAppStore((state) => state.consoleLines)
 
   const [selectorOpen, setSelectorOpen] = useState(false)
-  const [jumpInOpen, setJumpInOpen] = useState(true)
-  const [searchText, setSearchText] = useState('')
-  const [sortMode, setSortMode] = useState<SortMode>('recent')
-  const [loaderFilter, setLoaderFilter] = useState<LoaderFilter>('all')
-  const [sortOpen, setSortOpen] = useState(false)
-  const [filterOpen, setFilterOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState<HomeTab>('mods')
+  const [filterText, setFilterText] = useState('')
+  const [previewShot, setPreviewShot] = useState<InstanceScreenshot | null>(null)
+  const [serverFavicons, setServerFavicons] = useState<Record<string, string>>({})
+  const pingedServerIpsRef = useRef<Set<string>>(new Set())
+  const activeInstanceIdRef = useRef<string>('')
+  const logBoxRef = useRef<HTMLDivElement>(null)
 
   const instances = instancesQuery.data ?? EMPTY_INSTANCES
 
   const selectedInstance = useMemo(
-    () =>
-      instances.find((instance) => instance.id === selectedInstanceId) ??
-      instances.find((instance) => instance.id === 'default') ??
-      instances[0] ??
-      null,
+    () => resolveActiveInstance(instances, selectedInstanceId),
     [instances, selectedInstanceId],
   )
 
@@ -114,11 +105,45 @@ export function Home(): ReactNode {
     }
   }, [selectedInstance, selectedInstanceId, setSelectedInstance])
 
+  const activeId = selectedInstance?.id ?? ''
+  activeInstanceIdRef.current = activeId
+  const worldsQuery = useContentWorlds(selectedInstance?.id ?? null, Boolean(selectedInstance))
+  const serversQuery = useInstanceServers(activeId)
+  const screenshotsQuery = useInstanceScreenshots(activeId || undefined)
+  const updatesQuery = useContentUpdates(activeId, Boolean(selectedInstance))
+  const toggleContent = useToggleContent()
+  const removeContent = useRemoveContent()
+
+  useEffect(() => {
+    pingedServerIpsRef.current.clear()
+    setServerFavicons({})
+  }, [activeId])
+
+  useEffect(() => {
+    if (activeTab !== 'servers' || !activeId) return
+    const list = serversQuery.data ?? []
+    for (const srv of list) {
+      if (pingedServerIpsRef.current.has(srv.ip)) continue
+      pingedServerIpsRef.current.add(srv.ip)
+      const targetInstId = activeId
+      void invoke('servers:ping', { instanceId: targetInstId, ip: srv.ip })
+        .then((status) => {
+          if (activeInstanceIdRef.current !== targetInstId || !status.favicon) return
+          const favicon = status.favicon
+          setServerFavicons((prev) => ({ ...prev, [srv.ip]: favicon }))
+          void queryClient.invalidateQueries({ queryKey: ['servers', targetInstId] })
+        })
+        .catch(() => {})
+    }
+  }, [activeId, activeTab, queryClient, serversQuery.data])
+
   const isSelectedRunning = Boolean(isGameRunning && launchInstanceId === selectedInstance?.id)
   const isSelectedLaunching = Boolean(
     launchTaskId && launchInstanceId === selectedInstance?.id && !isSelectedRunning,
   )
-  const isOtherGameBusy = Boolean((launchTaskId || isGameRunning) && launchInstanceId !== selectedInstance?.id)
+  const isOtherGameBusy = Boolean(
+    (launchTaskId || isGameRunning) && launchInstanceId !== selectedInstance?.id,
+  )
 
   const disabledReason = useMemo(() => {
     if (!account) return t('play.reason.account')
@@ -147,68 +172,14 @@ export function Home(): ReactNode {
     t,
   ])
 
-  const libraryInstances = useMemo(() => {
-    let result = [...instances]
-    if (searchText.trim()) {
-      const q = searchText.trim().toLowerCase()
-      result = result.filter(
-        (inst) =>
-          inst.name.toLowerCase().includes(q) ||
-          inst.minecraftVersion.toLowerCase().includes(q) ||
-          inst.loader.type.toLowerCase().includes(q),
-      )
-    }
-    if (loaderFilter !== 'all') {
-      result = result.filter((inst) => inst.loader.type === loaderFilter)
-    }
-    if (sortMode === 'name') {
-      result.sort((a, b) => a.name.localeCompare(b.name))
-    } else {
-      result.sort((a, b) => {
-        const parsedA = a.lastPlayedAt ? Date.parse(a.lastPlayedAt) : 0
-        const parsedB = b.lastPlayedAt ? Date.parse(b.lastPlayedAt) : 0
-        const timeA = Number.isNaN(parsedA) ? 0 : parsedA
-        const timeB = Number.isNaN(parsedB) ? 0 : parsedB
-        if (timeA !== timeB) return timeB - timeA
-        return a.name.localeCompare(b.name)
-      })
-    }
-    return result
-  }, [instances, loaderFilter, searchText, sortMode])
-
-  const launchInstance = (instance: Instance): void => {
-    if (launchInFlightRef.current || launchTaskId !== null || isGameRunning) return
-    if (!account) {
-      pushToast(t('play.reason.account'), 'error')
-      return
-    }
+  const launchInstance = (instance: Instance, serverAddress?: string): void => {
+    setSelectedInstance(instance.id)
     if (!instance.minecraftVersion) {
-      pushToast(t('home.play.unavailable'), 'error')
+      void startLaunchInstance(instance, serverAddress)
       navigate(`/instances/${instance.id}`)
       return
     }
-    launchInFlightRef.current = true
-    setSelectedInstance(instance.id)
-    setLaunchInstanceId(instance.id)
-    setLastLaunchInstanceId(instance.id)
-    setLaunchProgress({ stage: t('home.launching'), completed: 0, total: 1000 })
-
-    invoke('launch:start', {
-      instanceId: instance.id,
-      versionId: instance.minecraftVersion,
-    })
-      .then((res) => {
-        registerLaunchTask(res.taskId, queryClient)
-      })
-      .catch((error: unknown) => {
-        setLaunchTaskId(null)
-        setLaunchProgress(null)
-        setLaunchInstanceId(null)
-        pushToast(errorMessage(error, t('error.unknown')), 'error')
-      })
-      .finally(() => {
-        launchInFlightRef.current = false
-      })
+    void startLaunchInstance(instance, serverAddress)
   }
 
   const startGame = (): void => {
@@ -231,407 +202,791 @@ export function Home(): ReactNode {
     })
   }
 
-  const handleSelectInstance = (instanceId: string): void => {
-    setSelectedInstance(instanceId)
-    setSelectorOpen(false)
-  }
-
   const lastPlayedText = useMemo(() => {
     if (!selectedInstance?.lastPlayedAt) return t('instances.neverPlayed')
     const d = new Date(selectedInstance.lastPlayedAt)
     return Number.isNaN(d.getTime())
       ? t('instances.neverPlayed')
       : t('instances.lastPlayed', {
-          date: new Intl.DateTimeFormat(language, { dateStyle: 'short', timeStyle: 'short' }).format(d),
+          date: new Intl.DateTimeFormat(language, {
+            dateStyle: 'medium',
+            timeStyle: 'short',
+          }).format(d),
         })
   }, [language, selectedInstance?.lastPlayedAt, t])
 
-  return (
-    <div className={styles.page} data-testid="home-screen">
-      <div className={styles.mainGrid}>
-        <div className={styles.leftColumn}>
-          {/* Section 1: Jump In */}
-          <section className={styles.jumpSection} aria-labelledby="jump-in-title">
-            <div className={styles.sectionHeaderRow}>
-              <button
-                type="button"
-                className={styles.sectionToggleBtn}
-                onClick={() => setJumpInOpen((prev) => !prev)}
-                aria-expanded={jumpInOpen}
-              >
-                <h1 id="jump-in-title" className={styles.jumpInTitle}>
-                  {t('home.jumpIn')}
-                </h1>
-                {jumpInOpen ? (
-                  <ChevronUp size={15} aria-hidden />
-                ) : (
-                  <ChevronDown size={15} aria-hidden />
-                )}
-              </button>
-            </div>
+  const content = selectedInstance?.content ?? []
+  const mods = useMemo(() => content.filter((entry) => entry.type === 'mod'), [content])
+  const resourcePacks = useMemo(
+    () => content.filter((entry) => entry.type === 'resourcepack'),
+    [content],
+  )
+  const shaders = useMemo(() => content.filter((entry) => entry.type === 'shader'), [content])
+  const worlds = worldsQuery.data ?? []
+  const servers = serversQuery.data ?? []
+  const visibleServers = useMemo(() => servers.filter((s) => !s.hideFromHome), [servers])
+  const screenshots = screenshotsQuery.data ?? []
 
-            {jumpInOpen ? (
-              <section className={styles.heroCard} aria-label={t('home.instanceSelect')}>
-                <div className={styles.heroContent}>
-                  <div className={styles.heroIdentity}>
-                    {selectedInstance ? (
-                      <InstanceIcon instance={selectedInstance} size={42} />
-                    ) : null}
-                    <div className={styles.heroMeta}>
-                      <div className={styles.heroTitleRow}>
-                        <h2 className={styles.heroTitle} data-testid="home-title">
-                          {selectedInstance ? (
-                            <>
-                              <span data-testid="summary-instance">{selectedInstance.name}</span>
-                              <span className={styles.titleDivider}> · </span>
-                              <span data-testid="summary-version">
-                                {selectedInstance.minecraftVersion}
-                              </span>
-                            </>
-                          ) : (
-                            <span>{t('home.noInstance')}</span>
-                          )}
-                        </h2>
-                        {selectedInstance && Date.now() - new Date(selectedInstance.createdAt).getTime() < 1000 * 60 * 60 * 24 ? (
-                          <span className={styles.newInstanceBadge}>
-                            <Plus size={10} strokeWidth={3} aria-hidden />
-                            <span>{t('home.newInstance')}</span>
-                          </span>
-                        ) : null}
-                      </div>
+  const updatesMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const item of updatesQuery.data ?? []) {
+      map.set(`${item.provider}:${item.projectId}`, item.latestVersionNumber)
+    }
+    return map
+  }, [updatesQuery.data])
 
-                      {selectedInstance ? (
-                        <div className={styles.heroSubtitle}>
-                          <span>
-                            {loaderBadgeLabel(selectedInstance)}{' '}
-                            {selectedInstance.minecraftVersion}
-                          </span>
-                          <span className={styles.heroSubtitleDot}>•</span>
-                          <span>{lastPlayedText}</span>
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
+  const q = filterText.trim().toLowerCase()
+  const filterContent = (items: InstanceContentEntry[]) =>
+    q ? items.filter((item) => item.fileName.toLowerCase().includes(q)) : items
 
-                  <div className={styles.heroActions}>
-                    {isSelectedRunning || isSelectedLaunching ? (
-                      <button
-                        type="button"
-                        className={styles.stopButton}
-                        onClick={isSelectedRunning ? stopGame : cancelLaunch}
-                        aria-label={isSelectedRunning ? t('home.stop') : t('home.cancelLaunch')}
-                        title={isSelectedRunning ? t('home.stopHint') : t('home.cancelHint')}
-                      >
-                        <Square size={15} fill="currentColor" aria-hidden />
-                      </button>
-                    ) : null}
+  const filteredMods = useMemo(() => filterContent(mods), [mods, q])
+  const filteredResourcePacks = useMemo(() => filterContent(resourcePacks), [resourcePacks, q])
+  const filteredShaders = useMemo(() => filterContent(shaders), [shaders, q])
+  const filteredWorlds = useMemo(
+    () =>
+      q
+        ? worlds.filter(
+            (w) => w.name.toLowerCase().includes(q) || w.folder.toLowerCase().includes(q),
+          )
+        : worlds,
+    [q, worlds],
+  )
+  const filteredServers = useMemo(
+    () =>
+      q
+        ? visibleServers.filter(
+            (s) => s.name.toLowerCase().includes(q) || s.ip.toLowerCase().includes(q),
+          )
+        : visibleServers,
+    [q, visibleServers],
+  )
+  const filteredScreenshots = useMemo(
+    () =>
+      q ? screenshots.filter((s) => s.fileName.toLowerCase().includes(q)) : screenshots,
+    [q, screenshots],
+  )
+  const filteredLogs = useMemo(() => {
+    const tail = consoleLines.slice(-160)
+    return q ? tail.filter((l) => l.line.toLowerCase().includes(q)) : tail
+  }, [consoleLines, q])
 
+  useEffect(() => {
+    if (activeTab !== 'log' || !logBoxRef.current) return
+    logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight
+  }, [activeTab, filteredLogs.length])
+
+  const handleToggle = (
+    provider: ContentProviderId,
+    projectId: string,
+    enabled: boolean,
+    fileName: string,
+  ): void => {
+    if (!selectedInstance) return
+    toggleContent.mutate(
+      { instanceId: selectedInstance.id, provider, projectId, enabled },
+      {
+        onSuccess: () => {
+          pushToast(
+            enabled
+              ? t('instance.modEnabledToast', { name: fileName })
+              : t('instance.modDisabledToast', { name: fileName }),
+          )
+        },
+        onError: (err) => {
+          pushToast(errorMessage(err, t('error.unknown')), 'error')
+        },
+      },
+    )
+  }
+
+  const handleRemove = (provider: ContentProviderId, projectId: string): void => {
+    if (!selectedInstance) return
+    removeContent.mutate(
+      { instanceId: selectedInstance.id, provider, projectId },
+      {
+        onSuccess: () => pushToast(t('instance.contentRemoved')),
+        onError: (err) =>
+          pushToast(errorMessage(err, t('instance.contentRemoveFailed')), 'error'),
+      },
+    )
+  }
+
+  const tabs: { id: HomeTab; label: string; count?: number }[] = [
+    { id: 'mods', label: t('home.tab.installedMods'), count: mods.length },
+    { id: 'worlds', label: t('instance.tabs.worlds'), count: worlds.length },
+    { id: 'servers', label: t('instance.tabs.servers'), count: visibleServers.length },
+    { id: 'resourcepacks', label: t('instance.tabs.resourcePacks'), count: resourcePacks.length },
+    { id: 'shaders', label: t('instance.tabs.shaders'), count: shaders.length },
+    { id: 'screenshots', label: t('nav.screenshots'), count: screenshots.length },
+    { id: 'log', label: t('home.tab.log') },
+  ]
+
+  const summaryText = (() => {
+    if (!selectedInstance) return ''
+    switch (activeTab) {
+      case 'mods':
+        return t('home.summary.mods', { count: mods.length, name: selectedInstance.name })
+      case 'worlds':
+        return t('home.summary.worlds', { count: worlds.length, name: selectedInstance.name })
+      case 'servers':
+        return t('home.summary.servers', { count: visibleServers.length, name: selectedInstance.name })
+      case 'resourcepacks':
+        return t('home.summary.resourcePacks', {
+          count: resourcePacks.length,
+          name: selectedInstance.name,
+        })
+      case 'shaders':
+        return t('home.summary.shaders', { count: shaders.length, name: selectedInstance.name })
+      case 'screenshots':
+        return t('home.summary.screenshots', {
+          count: screenshots.length,
+          name: selectedInstance.name,
+        })
+      case 'log':
+        return t('home.summary.log', { count: consoleLines.length })
+    }
+  })()
+
+  const browseTypeForTab =
+    activeTab === 'resourcepacks'
+      ? 'resourcepack'
+      : activeTab === 'shaders'
+        ? 'shader'
+        : activeTab === 'worlds'
+          ? 'world'
+          : 'mod'
+
+  const renderContentRows = (
+    items: InstanceContentEntry[],
+    emptyTitle: string,
+    icon: ReactNode,
+  ): ReactNode => {
+    if (items.length === 0) {
+      return (
+        <div className={styles.panelEmpty}>
+          <p>{emptyTitle}</p>
+          <GlassButton
+            size="sm"
+            variant="outline"
+            icon={<Plus size={14} aria-hidden />}
+            onClick={() => navigate(`/browse?type=${browseTypeForTab}`)}
+          >
+            {t('home.findMods')}
+          </GlassButton>
+        </div>
+      )
+    }
+
+    return (
+      <div className={styles.rowList}>
+        {items.map((entry) => {
+          const isEnabled = !entry.disabled
+          const updateVer = updatesMap.get(`${entry.provider}:${entry.projectId}`)
+          const cleanName = entry.fileName.replace(/\.(disabled|jar|zip)$/gi, '')
+          return (
+            <div key={`${entry.provider}:${entry.projectId}:${entry.fileName}`} className={styles.contentRow}>
+              <div className={styles.rowIcon}>
+                <ContentEntryIcon
+                  entry={entry}
+                  instanceId={selectedInstance?.id}
+                  size={38}
+                  fallback={icon}
+                />
+              </div>
+              <div className={styles.rowBody}>
+                <span className={styles.rowTitle}>{cleanName}</span>
+                <span className={styles.rowSub}>
+                  {entry.fileName} · {entry.provider === 'modrinth' ? 'Modrinth' : 'CurseForge'}
+                </span>
+              </div>
+
+              <div className={styles.rowRight}>
+                <span className={styles.providerBadge}>
+                  {entry.provider === 'modrinth' ? 'Modrinth' : 'CurseForge'}
+                </span>
+                <span
+                  className={`${styles.readyBadge} ${
+                    updateVer
+                      ? styles.updateBadge
+                      : !isEnabled
+                        ? styles.readyBadgeDisabled
+                        : ''
+                  }`}
+                >
+                  <span className={styles.readyDot} aria-hidden />
+                  {updateVer
+                    ? t('instance.updateAvailable', { version: updateVer })
+                    : isEnabled
+                      ? t('sidebar.ready')
+                      : t('instance.disabled')}
+                </span>
+
+                <GlassSwitch
+                  checked={isEnabled}
+                  disabled={isSelectedRunning || toggleContent.isPending}
+                  onCheckedChange={(checked) =>
+                    handleToggle(entry.provider, entry.projectId, checked, entry.fileName)
+                  }
+                  label={cleanName}
+                />
+
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild>
                     <button
                       type="button"
-                      className={`${styles.playButton} ${isSelectedLaunching ? styles.playButtonInstalling : ''}`}
-                      disabled={Boolean(disabledReason) || isSelectedRunning || isSelectedLaunching}
-                      onClick={startGame}
-                      data-testid="play-button"
-                      title={disabledReason || undefined}
+                      className={styles.rowMoreBtn}
+                      aria-label={entry.fileName}
                     >
-                      {isSelectedLaunching ? (
-                        <span>{t('home.launching')}</span>
-                      ) : (
-                        <>
-                          <Play size={14} fill="currentColor" aria-hidden />
-                          <span>{isSelectedRunning ? t('home.running') : t('home.play')}</span>
-                        </>
-                      )}
+                      <MoreVertical size={15} aria-hidden />
                     </button>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content
+                      className={styles.menuPanel}
+                      side="bottom"
+                      align="end"
+                      sideOffset={4}
+                    >
+                      <DropdownMenu.Item
+                        className={`${styles.menuItem} ${styles.menuItemDanger}`}
+                        disabled={isSelectedRunning || removeContent.isPending}
+                        onSelect={() => handleRemove(entry.provider, entry.projectId)}
+                      >
+                        <Trash2 size={14} aria-hidden />
+                        <span>{t('instances.delete')}</span>
+                      </DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    )
+  }
 
-                    <Popover.Root open={selectorOpen} onOpenChange={setSelectorOpen}>
-                      <Popover.Trigger asChild>
-                        <button
-                          type="button"
-                          className={styles.moreButton}
-                          aria-label={t('home.instanceSelect')}
-                          data-testid="instance-selector-trigger"
-                          title={t('home.selectInstanceHint')}
-                        >
-                          <MoreHorizontal size={18} aria-hidden />
-                        </button>
-                      </Popover.Trigger>
-                      <Popover.Portal>
-                        <Popover.Content
-                          className={styles.popoverContent}
-                          side="bottom"
-                          align="end"
-                          sideOffset={6}
-                        >
-                          <div
-                            className={styles.popoverPanel}
-                            data-testid="instance-selector"
-                            role="group"
-                            aria-label={t('home.instanceSelect')}
-                          >
-                            {instances.map((instance) => {
-                              const isSelected = instance.id === selectedInstance?.id
-                              return (
-                                <button
-                                  key={instance.id}
-                                  type="button"
-                                  className={styles.optionItem}
-                                  onClick={() => handleSelectInstance(instance.id)}
-                                  aria-pressed={isSelected}
-                                  data-testid={`instance-option-${instance.id}`}
-                                >
-                                  <InstanceIcon instance={instance} size={24} />
-                                  <div className={styles.optionText}>
-                                    <span className={styles.optionName}>{instance.name}</span>
-                                    <span className={styles.optionVersion}>
-                                      {instance.minecraftVersion} · {loaderBadgeLabel(instance)}
-                                    </span>
-                                  </div>
-                                  {isSelected ? <Check size={14} aria-hidden /> : null}
-                                </button>
-                              )
-                            })}
-
-                            <button
-                              type="button"
-                              className={styles.manageInstancesBtn}
-                              onClick={() => {
-                                setSelectorOpen(false)
-                                navigate('/instances')
-                              }}
-                            >
-                              <Plus size={14} aria-hidden />
-                              <span>{t('home.manageInstances')}</span>
-                            </button>
-                          </div>
-                        </Popover.Content>
-                      </Popover.Portal>
-                    </Popover.Root>
-                  </div>
+  return (
+    <div className={styles.page} data-testid="home-screen">
+      {instancesQuery.isLoading ? (
+        <div className={styles.emptyHero}>
+          <Spinner size={24} />
+          <p>{t('home.loadingInstances')}</p>
+        </div>
+      ) : instancesQuery.isError ? (
+        <div className={styles.emptyHero} role="alert">
+          <h1 className={styles.heroTitle}>{t('home.instances.error')}</h1>
+          <GlassButton
+            variant="primary"
+            icon={<RefreshCw size={14} aria-hidden />}
+            onClick={() => void instancesQuery.refetch()}
+          >
+            {t('common.retry')}
+          </GlassButton>
+        </div>
+      ) : !selectedInstance ? (
+        <div className={styles.emptyHero} data-testid="home-library-empty">
+          <h1 className={styles.heroTitle}>{t('instances.empty')}</h1>
+          <p className={styles.heroSubtitle}>{t('instances.createFirst')}</p>
+          <GlassButton
+            variant="primary"
+            icon={<Plus size={15} aria-hidden />}
+            onClick={() => setCreateDialogOpen(true)}
+            data-testid="home-create-instance"
+          >
+            {t('instances.create')}
+          </GlassButton>
+        </div>
+      ) : (
+        <>
+          <section className={styles.heroStage} aria-label={t('home.instanceSelect')}>
+            <div className={styles.heroTopRow}>
+              <div className={styles.heroIdentity}>
+                <InstanceIcon instance={selectedInstance} size={52} />
+                <div className={styles.heroHeading}>
+                  <h1 className={styles.heroTitle} data-testid="home-title">
+                    <span data-testid="summary-instance">{selectedInstance.name}</span>
+                  </h1>
+                  <p className={styles.heroSubtitle}>
+                    <span>{formatLoaderBadge(selectedInstance)}</span>
+                    <span className={styles.dot}>·</span>
+                    <span data-testid="summary-version">
+                      Minecraft {selectedInstance.minecraftVersion}
+                    </span>
+                    <span className={styles.dot}>·</span>
+                    <span>{lastPlayedText}</span>
+                  </p>
                 </div>
+              </div>
 
-                {isSelectedLaunching && launchProgress ? (
-                  <div className={styles.progressStrip}>
-                    <div
-                      className={styles.progressFill}
-                      style={{
-                        width: launchProgress.total
-                          ? `${Math.min(100, Math.round((launchProgress.completed / launchProgress.total) * 100))}%`
-                          : '50%',
-                      }}
-                    />
-                  </div>
-                ) : null}
-              </section>
-            ) : null}
-          </section>
+              <div className={styles.heroMetaActions}>
+                <button
+                  type="button"
+                  className={styles.metaChip}
+                  onClick={() => void updatesQuery.refetch()}
+                  disabled={updatesQuery.isFetching}
+                >
+                  <RefreshCw
+                    size={14}
+                    className={updatesQuery.isFetching ? styles.spin : ''}
+                    aria-hidden
+                  />
+                  <span>
+                    {updatesMap.size > 0
+                      ? t('home.updatesFound', { count: updatesMap.size })
+                      : t('home.latestVersion')}
+                  </span>
+                </button>
 
-          {/* Section 2: Library */}
-          <section className={styles.librarySection} aria-labelledby="library-title">
-            <div className={styles.libraryHeader}>
-              <h2 id="library-title" className={styles.libraryTitle}>
-                {t('home.library')}
-              </h2>
+                <button
+                  type="button"
+                  className={styles.metaChip}
+                  onClick={() => navigate(`/instances/${selectedInstance.id}`)}
+                >
+                  <SlidersHorizontal size={14} aria-hidden />
+                  <span>{t('instances.detail')}</span>
+                </button>
+              </div>
             </div>
 
-            <div className={styles.libraryToolbar}>
-              <div className={styles.toolbarTop}>
-                <div className={styles.searchBox}>
-                  <Search size={14} className={styles.searchIcon} aria-hidden />
-                  <input
-                    type="text"
-                    className={styles.searchInput}
-                    placeholder={t('home.search')}
-                    value={searchText}
-                    onChange={(e) => setSearchText(e.target.value)}
-                    aria-label={t('home.search')}
-                    data-testid="home-library-search"
-                  />
+            <div className={styles.heroControlsRow}>
+              <div className={styles.playCluster}>
+                {isSelectedRunning || isSelectedLaunching ? (
+                  <button
+                    type="button"
+                    className={styles.stopButton}
+                    onClick={isSelectedRunning ? stopGame : cancelLaunch}
+                    aria-label={isSelectedRunning ? t('home.stop') : t('home.cancelLaunch')}
+                    title={isSelectedRunning ? t('home.stopHint') : t('home.cancelHint')}
+                  >
+                    <Square size={15} fill="currentColor" aria-hidden />
+                  </button>
+                ) : null}
+
+                <div className={styles.playSplit}>
+                  <button
+                    type="button"
+                    className={`${styles.playButton} ${isSelectedLaunching ? styles.playButtonBusy : ''}`}
+                    disabled={
+                      Boolean(disabledReason) || isSelectedRunning || isSelectedLaunching
+                    }
+                    onClick={startGame}
+                    data-testid="play-button"
+                    title={disabledReason || undefined}
+                  >
+                    {isSelectedLaunching ? (
+                      <span>{t('home.launching')}</span>
+                    ) : (
+                      <>
+                        <Play size={16} fill="currentColor" aria-hidden />
+                        <span>{isSelectedRunning ? t('home.running') : t('home.play')}</span>
+                      </>
+                    )}
+                  </button>
+
+                  <Popover.Root open={selectorOpen} onOpenChange={setSelectorOpen}>
+                    <Popover.Trigger asChild>
+                      <button
+                        type="button"
+                        className={styles.playDropdownTrigger}
+                        aria-label={t('home.instanceSelect')}
+                        data-testid="instance-selector-trigger"
+                        title={t('home.selectInstanceHint')}
+                      >
+                        <MoreHorizontal size={16} aria-hidden />
+                      </button>
+                    </Popover.Trigger>
+                    <Popover.Portal>
+                      <Popover.Content
+                        className={styles.popoverContent}
+                        side="bottom"
+                        align="start"
+                        sideOffset={6}
+                      >
+                        <div
+                          className={styles.popoverPanel}
+                          data-testid="instance-selector"
+                          role="group"
+                          aria-label={t('home.instanceSelect')}
+                        >
+                          {instances.map((instance) => {
+                            const isSelected = instance.id === selectedInstance.id
+                            return (
+                              <button
+                                key={instance.id}
+                                type="button"
+                                className={styles.optionItem}
+                                onClick={() => {
+                                  setSelectedInstance(instance.id)
+                                  setSelectorOpen(false)
+                                }}
+                                aria-pressed={isSelected}
+                                data-testid={`instance-option-${instance.id}`}
+                              >
+                                <InstanceIcon instance={instance} size={24} />
+                                <div className={styles.optionText}>
+                                  <span className={styles.optionName}>{instance.name}</span>
+                                  <span className={styles.optionVersion}>
+                                    {instance.minecraftVersion} · {formatLoaderBadge(instance)}
+                                  </span>
+                                </div>
+                                {isSelected ? <Check size={14} aria-hidden /> : null}
+                              </button>
+                            )
+                          })}
+
+                          <button
+                            type="button"
+                            className={styles.manageInstancesBtn}
+                            onClick={() => {
+                              setSelectorOpen(false)
+                              navigate('/instances')
+                            }}
+                          >
+                            <Plus size={14} aria-hidden />
+                            <span>{t('home.manageInstances')}</span>
+                          </button>
+                        </div>
+                      </Popover.Content>
+                    </Popover.Portal>
+                  </Popover.Root>
                 </div>
 
                 <button
                   type="button"
-                  className={styles.newInstanceBtn}
-                  onClick={() => setCreateDialogOpen(true)}
-                  data-testid="home-create-instance"
+                  className={styles.squareAction}
+                  onClick={() => {
+                    void invoke('instances:openFolder', { id: selectedInstance.id }).catch(
+                      (err: unknown) => {
+                        pushToast(errorMessage(err, t('error.unknown')), 'error')
+                      },
+                    )
+                  }}
+                  aria-label={t('instances.openFolder')}
+                  title={t('instances.openFolder')}
                 >
-                  <Plus size={14} strokeWidth={2.6} aria-hidden />
-                  <span>{t('home.newInstance')}</span>
+                  <FolderOpen size={17} aria-hidden />
                 </button>
-              </div>
 
-              <div className={styles.controlsRow}>
-                <div className={styles.controlsLeft}>
-                  <Popover.Root open={sortOpen} onOpenChange={setSortOpen}>
-                    <Popover.Trigger asChild>
-                      <button type="button" className={styles.chipButton} data-testid="home-library-sort">
-                        <SlidersHorizontal size={13} aria-hidden />
-                        <span>{sortMode === 'recent' ? t('home.sort.recent') : t('home.sort.name')}</span>
-                        <ChevronDown size={13} aria-hidden />
-                      </button>
-                    </Popover.Trigger>
-                    <Popover.Portal>
-                      <Popover.Content
-                        className={styles.popoverContent}
-                        side="bottom"
-                        align="start"
-                        sideOffset={6}
-                      >
-                        <div className={styles.menuPanel} role="menu" aria-label={t('home.sortMenuAria')}>
-                          {SORT_MODES.map((mode) => (
-                            <button
-                              key={mode}
-                              type="button"
-                              role="menuitemradio"
-                              aria-checked={sortMode === mode}
-                              className={styles.menuItem}
-                              onClick={() => {
-                                setSortMode(mode)
-                                setSortOpen(false)
-                              }}
-                            >
-                              <span>{mode === 'recent' ? t('home.sort.recent') : t('home.sort.name')}</span>
-                              {sortMode === mode ? <Check size={13} aria-hidden /> : null}
-                            </button>
-                          ))}
-                        </div>
-                      </Popover.Content>
-                    </Popover.Portal>
-                  </Popover.Root>
-
-                  <Popover.Root open={filterOpen} onOpenChange={setFilterOpen}>
-                    <Popover.Trigger asChild>
-                      <button
-                        type="button"
-                        className={`${styles.chipButton} ${loaderFilter !== 'all' ? styles.chipButtonActive : ''}`}
-                        data-testid="home-library-filter"
-                      >
-                        <Filter size={13} aria-hidden />
-                        <span>{loaderFilter === 'all' ? t('instances.allLoaders') : LOADER_NAMES[loaderFilter]}</span>
-                        <ChevronDown size={13} aria-hidden />
-                      </button>
-                    </Popover.Trigger>
-                    <Popover.Portal>
-                      <Popover.Content
-                        className={styles.popoverContent}
-                        side="bottom"
-                        align="start"
-                        sideOffset={6}
-                      >
-                        <div className={styles.menuPanel} role="menu" aria-label={t('home.filterMenuAria')}>
-                          {LOADER_FILTERS.map((loader) => (
-                            <button
-                              key={loader}
-                              type="button"
-                              role="menuitemradio"
-                              aria-checked={loaderFilter === loader}
-                              className={styles.menuItem}
-                              onClick={() => {
-                                setLoaderFilter(loader)
-                                setFilterOpen(false)
-                              }}
-                            >
-                              <span>{loader === 'all' ? t('instances.allLoaders') : LOADER_NAMES[loader]}</span>
-                              {loaderFilter === loader ? <Check size={13} aria-hidden /> : null}
-                            </button>
-                          ))}
-                        </div>
-                      </Popover.Content>
-                    </Popover.Portal>
-                  </Popover.Root>
-                </div>
+                <button
+                  type="button"
+                  className={styles.squareAction}
+                  onClick={() => navigate(`/instances/${selectedInstance.id}`)}
+                  aria-label={t('instances.detail')}
+                  title={t('instances.detail')}
+                >
+                  <Pencil size={17} aria-hidden />
+                </button>
               </div>
             </div>
 
-            {instancesQuery.isLoading ? (
-              <div className={styles.libraryGrid} aria-busy="true" aria-label={t('home.loadingInstances')}>
-                {Array.from({ length: 4 }, (_, index) => (
-                  <div key={index} className={styles.cardSkeleton} />
-                ))}
+            {isSelectedLaunching && launchProgress ? (
+              <div className={styles.launchProgressWrap}>
+                <div className={styles.progressMeta}>
+                  <span>{launchProgress.stage}</span>
+                  {launchProgress.total ? (
+                    <span>
+                      {Math.min(
+                        100,
+                        Math.round((launchProgress.completed / launchProgress.total) * 100),
+                      )}
+                      %
+                    </span>
+                  ) : null}
+                </div>
+                <div className={styles.progressStrip}>
+                  <div
+                    className={styles.progressFill}
+                    style={{
+                      width: launchProgress.total
+                        ? `${Math.min(100, Math.round((launchProgress.completed / launchProgress.total) * 100))}%`
+                        : '50%',
+                    }}
+                  />
+                </div>
               </div>
-            ) : instancesQuery.isError ? (
-              <div className={styles.libraryEmpty} role="alert">
-                <p className={styles.libraryEmptyTitle}>{t('home.instances.error')}</p>
-                <p className={styles.libraryEmptyHint}>{t('common.retry')}</p>
-                <GlassButton
-                  variant="primary"
-                  icon={<RefreshCw size={14} aria-hidden />}
-                  onClick={() => {
-                    void instancesQuery.refetch()
-                  }}
-                >
-                  {t('common.retry')}
-                </GlassButton>
-              </div>
-            ) : instances.length === 0 ? (
-              <div className={styles.libraryEmpty} data-testid="home-library-empty">
-                <p className={styles.libraryEmptyTitle}>{t('instances.empty')}</p>
-                <p className={styles.libraryEmptyHint}>{t('instances.createFirst')}</p>
-                <GlassButton
-                  variant="primary"
-                  icon={<Plus size={15} aria-hidden />}
-                  onClick={() => setCreateDialogOpen(true)}
-                >
-                  {t('instances.create')}
-                </GlassButton>
-              </div>
-            ) : libraryInstances.length === 0 ? (
-              <p className={styles.noResults} data-testid="home-library-noresults">
-                {t('common.noResults')}
-              </p>
-            ) : (
-              <div className={styles.libraryGrid} data-testid="home-library-grid">
-                {libraryInstances.map((instance) => {
-                  const instanceRunning = Boolean(
-                    isGameRunning && launchInstanceId === instance.id,
-                  )
-                  const instanceLaunching = Boolean(
-                    launchTaskId && launchInstanceId === instance.id && !instanceRunning,
-                  )
-                  return (
-                    <InstanceCard
-                      key={instance.id}
-                      instance={instance}
-                      onLaunch={launchInstance}
-                      isLaunching={instanceLaunching}
-                      isRunning={instanceRunning}
-                    />
-                  )
-                })}
-              </div>
-            )}
+            ) : null}
           </section>
-        </div>
 
-        {/* Kolom kanan: panduan awal dan status akun. */}
-        <RightSidebar mode="home" />
-      </div>
+          <section className={styles.cockpitPanel} aria-label={selectedInstance.name}>
+            <div className={styles.cockpitTabs} role="tablist">
+              {tabs.map((tab) => {
+                const active = activeTab === tab.id
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`${styles.cockpitTab} ${active ? styles.cockpitTabActive : ''}`}
+                    onClick={() => setActiveTab(tab.id)}
+                    data-testid={`home-tab-${tab.id}`}
+                  >
+                    <span>{tab.label}</span>
+                    {typeof tab.count === 'number' ? (
+                      <span className={styles.tabCount}>{tab.count}</span>
+                    ) : null}
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className={styles.cockpitToolbar}>
+              <span className={styles.toolbarSummary}>{summaryText}</span>
+
+              <div className={styles.toolbarRight}>
+                <div className={styles.filterBox}>
+                  <Search size={14} className={styles.filterIcon} aria-hidden />
+                  <input
+                    type="text"
+                    className={styles.filterInput}
+                    value={filterText}
+                    onChange={(e) => setFilterText(e.target.value)}
+                    placeholder={t('home.filterInstalled')}
+                    aria-label={t('home.filterInstalled')}
+                  />
+                </div>
+
+                {activeTab === 'servers' ? (
+                  <button
+                    type="button"
+                    className={styles.findBtn}
+                    onClick={() => navigate('/servers')}
+                  >
+                    <Plus size={14} aria-hidden />
+                    <span>{t('servers.manage')}</span>
+                  </button>
+                ) : activeTab === 'log' ? (
+                  <button
+                    type="button"
+                    className={styles.findBtn}
+                    onClick={() => navigate('/console')}
+                  >
+                    <Terminal size={14} aria-hidden />
+                    <span>{t('nav.console')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className={styles.findBtn}
+                    onClick={() => navigate(`/browse?type=${browseTypeForTab}`)}
+                    data-testid="home-find-mods"
+                  >
+                    <Plus size={14} aria-hidden />
+                    <span>{t('home.findMods')}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className={styles.cockpitBody}>
+              {activeTab === 'mods'
+                ? renderContentRows(
+                    filteredMods,
+                    t('instance.emptyMods'),
+                    <Puzzle size={18} aria-hidden />,
+                  )
+                : null}
+
+              {activeTab === 'resourcepacks'
+                ? renderContentRows(
+                    filteredResourcePacks,
+                    t('instance.emptyResourcePacks'),
+                    <Sparkles size={18} aria-hidden />,
+                  )
+                : null}
+
+              {activeTab === 'shaders'
+                ? renderContentRows(
+                    filteredShaders,
+                    t('instance.emptyShaders'),
+                    <Sun size={18} aria-hidden />,
+                  )
+                : null}
+
+              {activeTab === 'worlds' ? (
+                filteredWorlds.length === 0 ? (
+                  <div className={styles.panelEmpty}>
+                    <p>{t('instance.emptyWorlds')}</p>
+                    <GlassButton
+                      size="sm"
+                      variant="outline"
+                      icon={<FolderOpen size={14} aria-hidden />}
+                      onClick={() => {
+                        void invoke('instances:openFolder', {
+                          id: selectedInstance.id,
+                          subfolder: 'saves',
+                        }).catch((error: unknown) => {
+                          pushToast(errorMessage(error, t('error.unknown')), 'error')
+                        })
+                      }}
+                    >
+                      {t('instances.openFolder')}
+                    </GlassButton>
+                  </div>
+                ) : (
+                  <div className={styles.rowList}>
+                    {filteredWorlds.map((world) => (
+                      <div key={world.folder} className={styles.contentRow}>
+                        <div className={styles.rowIcon}>
+                          <FolderOpen size={18} aria-hidden />
+                        </div>
+                        <div className={styles.rowBody}>
+                          <span className={styles.rowTitle}>{world.name}</span>
+                          <span className={styles.rowSub}>{world.folder}</span>
+                        </div>
+                        <div className={styles.rowRight}>
+                          <GlassButton
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              void invoke('instances:openFolder', {
+                                id: selectedInstance.id,
+                                subfolder: 'saves',
+                              }).catch((error: unknown) => {
+                                pushToast(errorMessage(error, t('error.unknown')), 'error')
+                              })
+                            }}
+                          >
+                            {t('instances.openFolder')}
+                          </GlassButton>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : null}
+
+              {activeTab === 'servers' ? (
+                filteredServers.length === 0 ? (
+                  <div className={styles.panelEmpty}>
+                    <p>{t('servers.empty')}</p>
+                    <GlassButton
+                      size="sm"
+                      variant="outline"
+                      icon={<Server size={14} aria-hidden />}
+                      onClick={() => navigate('/servers')}
+                    >
+                      {t('servers.manage')}
+                    </GlassButton>
+                  </div>
+                ) : (
+                  <div className={styles.rowList}>
+                    {filteredServers.map((srv, idx) => (
+                      <div key={`${srv.ip}-${idx}`} className={styles.contentRow}>
+                        <div className={styles.rowIcon}>
+                          <ServerFavicon
+                            icon={serverFavicons[srv.ip] ?? srv.icon}
+                            size={38}
+                            fallbackSize={18}
+                          />
+                        </div>
+                        <div className={styles.rowBody}>
+                          <span className={styles.rowTitle}>{srv.name}</span>
+                          <span className={styles.rowSub}>{srv.ip}</span>
+                        </div>
+                        <div className={styles.rowRight}>
+                          <GlassButton
+                            size="sm"
+                            variant="primary"
+                            disabled={
+                              Boolean(disabledReason) ||
+                              isSelectedRunning ||
+                              isSelectedLaunching
+                            }
+                            onClick={() => launchInstance(selectedInstance, srv.ip)}
+                          >
+                            {t('home.play')}
+                          </GlassButton>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : null}
+
+              {activeTab === 'screenshots' ? (
+                filteredScreenshots.length === 0 ? (
+                  <div className={styles.panelEmpty}>
+                    <p>{t('screenshots.empty')}</p>
+                  </div>
+                ) : (
+                  <div className={styles.shotGrid}>
+                    {filteredScreenshots.slice(0, 12).map((shot) => (
+                      <button
+                        key={shot.filePath}
+                        type="button"
+                        className={styles.shotCard}
+                        onClick={() => setPreviewShot(shot)}
+                      >
+                        <img
+                          src={screenshotSrc(shot.filePath)}
+                          alt={shot.fileName}
+                          width={220}
+                          height={124}
+                          loading="lazy"
+                        />
+                        <span className={styles.shotName}>{shot.fileName}</span>
+                      </button>
+                    ))}
+                  </div>
+                )
+              ) : null}
+
+              {activeTab === 'log' ? (
+                filteredLogs.length === 0 ? (
+                  <div className={styles.panelEmpty}>
+                    <p>{t('console.empty')}</p>
+                  </div>
+                ) : (
+                  <div ref={logBoxRef} className={styles.logBox}>
+                    {filteredLogs.map((entry, idx) => (
+                      <div key={`${entry.time}-${idx}`} className={styles.logLine}>
+                        <span
+                          className={`${styles.logStream} ${
+                            entry.stream === 'stderr' ? styles.logStreamStderr : ''
+                          }`}
+                        >
+                          {entry.stream}
+                        </span>
+                        <span
+                          className={`${styles.logMsg} ${
+                            entry.stream === 'stderr' ? styles.logMsgStderr : ''
+                          }`}
+                        >
+                          {entry.line}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : null}
+            </div>
+          </section>
+        </>
+      )}
 
       <span id="play-disabled-reason" data-testid="play-reason" style={{ display: 'none' }}>
         {disabledReason}
       </span>
 
-      {versionsQuery.isError ? (
-        <div className={styles.errorBanner} role="alert">
-          <span>{t('home.versions.error')}</span>
-          <button
-            type="button"
-            className={styles.retryVersions}
-            onClick={() => {
-              void versionsQuery.refetch()
-            }}
-            disabled={versionsQuery.isFetching}
-            aria-label={t('common.retry')}
-            title={t('common.retry')}
-          >
-            {versionsQuery.isFetching ? (
-              <Spinner size={13} />
-            ) : (
-              <RefreshCw size={13} aria-hidden />
-            )}
-          </button>
-        </div>
-      ) : null}
+      <GlassDialog
+        open={previewShot !== null}
+        onOpenChange={(open) => {
+          if (!open) setPreviewShot(null)
+        }}
+        title={previewShot?.fileName ?? t('nav.screenshots')}
+        closeLabel={t('common.close')}
+        size="lg"
+      >
+        {previewShot ? (
+          <img
+            src={screenshotSrc(previewShot.filePath)}
+            alt={previewShot.fileName}
+            className={styles.shotPreviewImg}
+          />
+        ) : null}
+      </GlassDialog>
 
       {createDialogOpen ? (
         <Suspense fallback={null}>

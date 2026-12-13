@@ -67,7 +67,7 @@ import {
   useVersions,
 } from '../api/queries'
 import { errorMessage, invoke } from '../api/launcher'
-import { registerLaunchTask } from '../api/task-registration'
+import { useLaunchInstance } from '../hooks/useLaunchInstance'
 import { useAppStore } from '../stores/app-store'
 import { GlassButton } from '../components/GlassButton/GlassButton'
 import { GlassCard } from '../components/GlassCard/GlassCard'
@@ -78,6 +78,8 @@ import { GlassSlider } from '../components/GlassSlider/GlassSlider'
 import { GlassSwitch } from '../components/GlassSwitch/GlassSwitch'
 import { InstanceDownloader } from '../components/InstanceDownloader/InstanceDownloader'
 import { InstanceIcon } from '../components/InstanceIcon/InstanceIcon'
+import { ContentEntryIcon } from '../components/ContentEntryIcon/ContentEntryIcon'
+import { ServerFavicon } from '../components/ServerFavicon/ServerFavicon'
 
 import styles from './InstanceDetail.module.css'
 import { Spinner } from '../components/Spinner/Spinner'
@@ -164,6 +166,7 @@ type InstanceManageTab =
   | 'settings'
 
 interface VirtualizedContentListProps {
+  instanceId: string
   items: InstanceContentEntry[]
   updatesMap: Map<string, { latestVersionNumber: string }>
   icon: ReactNode
@@ -177,6 +180,7 @@ interface VirtualizedContentListProps {
 }
 
 function VirtualizedContentList({
+  instanceId,
   items,
   updatesMap,
   icon,
@@ -208,7 +212,8 @@ function VirtualizedContentList({
     if (containerRef.current && scrollEl) {
       const cRect = containerRef.current.getBoundingClientRect()
       const sRect = scrollEl.getBoundingClientRect()
-      setOffsetTop(cRect.top - sRect.top + scrollEl.scrollTop)
+      const nextOffset = cRect.top - sRect.top + scrollEl.scrollTop
+      setOffsetTop((prev) => (Math.abs(prev - nextOffset) > 0.5 ? nextOffset : prev))
     }
   }, [getScrollElement])
 
@@ -216,16 +221,20 @@ function VirtualizedContentList({
     measureOffset()
     window.addEventListener('resize', measureOffset)
     const el = containerRef.current
+    const scrollEl = getScrollElement()
     const observer =
-      el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measureOffset) : null
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measureOffset) : null
     if (observer && el) {
       observer.observe(el)
+    }
+    if (observer && scrollEl && scrollEl !== el) {
+      observer.observe(scrollEl)
     }
     return () => {
       window.removeEventListener('resize', measureOffset)
       observer?.disconnect()
     }
-  }, [measureOffset, items.length])
+  }, [measureOffset, getScrollElement, items.length])
 
   const virtualizer = useVirtualizer({
     count: items.length,
@@ -251,7 +260,7 @@ function VirtualizedContentList({
         const update = updatesMap.get(`${entry.provider}:${entry.projectId}`)
         return (
           <div
-            key={`${entry.provider}:${entry.projectId}`}
+            key={`${entry.provider}:${entry.projectId}:${entry.worldFolder ?? ''}:${entry.fileName}`}
             ref={virtualizer.measureElement}
             data-index={virtualRow.index}
             style={{
@@ -267,7 +276,7 @@ function VirtualizedContentList({
             >
               <div className={styles.itemDetails}>
                 <div className={`${styles.itemIcon} ${entry.disabled ? styles.itemIconDisabled : ''}`}>
-                  {icon}
+                  <ContentEntryIcon entry={entry} instanceId={instanceId} size={38} fallback={icon} />
                 </div>
                 <div className={styles.itemText}>
                   <div className={styles.contentTitleRow}>
@@ -339,9 +348,11 @@ export function InstanceDetail(): ReactNode {
   const { t, language } = useI18n()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const launchInFlightRef = useRef(false)
   const instancesQuery = useInstances()
   const activeAccountQuery = useActiveAccount()
+  const { launchInstance, isAnyLaunchBusy } = useLaunchInstance({
+    account: activeAccountQuery.account,
+  })
   const removeInstance = useRemoveInstance()
   const updateInstance = useUpdateInstance()
   const removeContent = useRemoveContent()
@@ -350,9 +361,6 @@ export function InstanceDetail(): ReactNode {
   const settingsQuery = useSettings()
   const memoryQuery = useMemoryInfo()
   const pushToast = useAppStore((state) => state.pushToast)
-  const setLaunchInstanceId = useAppStore((state) => state.setLaunchInstanceId)
-  const setLastLaunchInstanceId = useAppStore((state) => state.setLastLaunchInstanceId)
-  const setLaunchProgress = useAppStore((state) => state.setLaunchProgress)
   const launchTaskId = useAppStore((state) => state.launchTaskId)
   const launchInstanceId = useAppStore((state) => state.launchInstanceId)
   const isGameRunning = useAppStore((state) => state.isGameRunning)
@@ -401,12 +409,15 @@ export function InstanceDetail(): ReactNode {
   const autoPingedIpsRef = useRef<Set<string>>(new Set())
   const activeInstanceIdRef = useRef<string | undefined>(id)
   activeInstanceIdRef.current = id
+  const isMountedRef = useRef(true)
   const copyTimerRef = useRef<number | null>(null)
 
   const lastSyncedInstanceIdRef = useRef<string | null>(null)
 
   useEffect(() => {
+    isMountedRef.current = true
     return () => {
+      isMountedRef.current = false
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current)
       }
@@ -510,7 +521,7 @@ export function InstanceDetail(): ReactNode {
 
   const releases = useMemo(() => {
     const list = (versionsQuery.data ?? []).filter((v) => v.type === 'release')
-    return list.slice().sort((a, b) => compareMinecraftVersions(b.id, a.id))
+    return list.slice().sort((a, b) => compareMinecraftVersions(a.id, b.id))
   }, [versionsQuery.data])
 
   const versionOptions: GlassSelectOption[] = useMemo(() => {
@@ -595,13 +606,13 @@ export function InstanceDetail(): ReactNode {
       setServerStatuses((prev) => ({ ...prev, [ip]: 'loading' }))
       try {
         const status = await invoke('servers:ping', { instanceId: targetId, ip })
-        if (activeInstanceIdRef.current !== targetId) return
+        if (!isMountedRef.current || activeInstanceIdRef.current !== targetId) return
         setServerStatuses((prev) => ({ ...prev, [ip]: status }))
         if (status.favicon) {
           void queryClient.invalidateQueries({ queryKey: ['servers', targetId] })
         }
       } catch {
-        if (activeInstanceIdRef.current !== targetId) return
+        if (!isMountedRef.current || activeInstanceIdRef.current !== targetId) return
         setServerStatuses((prev) => ({
           ...prev,
           [ip]: {
@@ -622,14 +633,23 @@ export function InstanceDetail(): ReactNode {
   )
 
   const pingAllServers = useCallback(async (): Promise<void> => {
-    if (servers.length === 0) return
+    const targetId = id
+    if (servers.length === 0 || !targetId) return
     setIsRefreshingServers(true)
     try {
       await Promise.all(servers.map((s) => pingSingleServer(s.ip)))
     } finally {
-      setIsRefreshingServers(false)
+      if (isMountedRef.current && activeInstanceIdRef.current === targetId) {
+        setIsRefreshingServers(false)
+      }
     }
-  }, [servers, pingSingleServer])
+  }, [id, servers, pingSingleServer])
+
+  useEffect(() => {
+    autoPingedIpsRef.current.clear()
+    setServerStatuses({})
+    setIsRefreshingServers(false)
+  }, [id])
 
   useEffect(() => {
     if (activeTab !== 'servers') {
@@ -647,17 +667,22 @@ export function InstanceDetail(): ReactNode {
   const handlePickIconFile = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = e.target.files?.[0]
     e.target.value = ''
-    if (!file) return
+    if (!file || !instance) return
+    const targetId = instance.id
     try {
       const dataUrl = await resizeInstanceIconFile(file)
+      if (!isMountedRef.current || activeInstanceIdRef.current !== targetId) return
       setEditIconUrl(dataUrl)
     } catch {
-      pushToast(t('instance.iconInvalidFile'), 'error')
+      if (isMountedRef.current) {
+        pushToast(t('instance.iconInvalidFile'), 'error')
+      }
     }
   }
 
   const handleDetectModpackIcon = async (): Promise<void> => {
     if (!instance || isDetectingIcon) return
+    const targetId = instance.id
     setIsDetectingIcon(true)
     try {
       const modpackEntry = instance.content?.find((entry) => entry.type === 'modpack')
@@ -666,6 +691,7 @@ export function InstanceDetail(): ReactNode {
           provider: modpackEntry.provider,
           projectId: modpackEntry.projectId,
         })
+        if (!isMountedRef.current || activeInstanceIdRef.current !== targetId) return
         if (project.iconUrl) {
           setEditIconUrl(project.iconUrl)
           pushToast(t('instance.iconDetected'), 'info')
@@ -680,6 +706,7 @@ export function InstanceDetail(): ReactNode {
         page: 1,
         pageSize: 5,
       })
+      if (!isMountedRef.current || activeInstanceIdRef.current !== targetId) return
       const matchedIcon = findMatchingModpackIcon(searchRes.items, instance.id, queryText)
       if (matchedIcon) {
         setEditIconUrl(matchedIcon)
@@ -688,14 +715,19 @@ export function InstanceDetail(): ReactNode {
         pushToast(t('instance.iconNotFound'), 'info')
       }
     } catch (err) {
-      pushToast(errorMessage(err, t('error.unknown')), 'error')
+      if (isMountedRef.current && activeInstanceIdRef.current === targetId) {
+        pushToast(errorMessage(err, t('error.unknown')), 'error')
+      }
     } finally {
-      setIsDetectingIcon(false)
+      if (isMountedRef.current) {
+        setIsDetectingIcon(false)
+      }
     }
   }
 
   const handleSaveSettings = async (): Promise<void> => {
     if (!instance) return
+    const targetId = instance.id
     if (!editName.trim()) {
       pushToast(t('createInstance.nameRequired'), 'error')
       return
@@ -749,6 +781,7 @@ export function InstanceDetail(): ReactNode {
           extra: parsedExtraArgs,
         },
       })
+      if (!isMountedRef.current || activeInstanceIdRef.current !== targetId) return
       lastSyncedInstanceIdRef.current = null
       pushToast(t('instance.saved'), 'info')
     } catch (err) {
@@ -782,41 +815,21 @@ export function InstanceDetail(): ReactNode {
   }
 
   const handleLaunch = async (serverAddress?: string): Promise<void> => {
-    if (launchInFlightRef.current || launchTaskId !== null || isGameRunning) {
-      return
-    }
-    if (!activeAccountQuery.account) {
-      pushToast(t('play.reason.account'), 'error')
-      return
-    }
-    if (!instance.minecraftVersion) {
-      pushToast(t('home.play.unavailable'), 'error')
-      return
-    }
-    launchInFlightRef.current = true
-    setLaunchInstanceId(instance.id)
-    setLastLaunchInstanceId(instance.id)
-    setLaunchProgress({ stage: t('home.launching'), completed: 0, total: 1000 })
-    try {
-      const res = await window.launcher.invoke('launch:start', {
-        instanceId: instance.id,
-        versionId: instance.minecraftVersion,
-        ...(serverAddress ? { serverAddress } : {}),
+    if (!instance) return
+    await launchInstance(instance, serverAddress)
+  }
+
+  const handleStopGame = (): void => {
+    if (!instance) return
+    if (launchTaskId && !isGameRunning) {
+      void invoke('tasks:cancel', { taskId: launchTaskId }).catch((err: unknown) => {
+        pushToast(errorMessage(err, t('error.unknown')), 'error')
       })
-      if (!res.ok) {
-        setLaunchInstanceId(null)
-        setLaunchProgress(null)
-        pushToast(res.error.message, 'error')
-        return
-      }
-      registerLaunchTask(res.data.taskId, queryClient)
-    } catch (err) {
-      setLaunchInstanceId(null)
-      setLaunchProgress(null)
-      pushToast(errorMessage(err, t('error.unknown')), 'error')
-    } finally {
-      launchInFlightRef.current = false
+      return
     }
+    void invoke('launch:kill', { instanceId: instance.id }).catch((err: unknown) => {
+      pushToast(errorMessage(err, t('error.unknown')), 'error')
+    })
   }
 
   const handleOpenFolder = (
@@ -830,9 +843,11 @@ export function InstanceDetail(): ReactNode {
   const handleDelete = (): void => {
     removeInstance.mutate(instance.id, {
       onSuccess: () => {
-        setDeleteOpen(false)
         pushToast(t('instances.deleted'))
-        navigate('/instances')
+        if (isMountedRef.current) {
+          setDeleteOpen(false)
+          navigate('/instances')
+        }
       },
       onError: (err) => {
         pushToast(errorMessage(err, t('error.unknown')), 'error')
@@ -938,24 +953,26 @@ export function InstanceDetail(): ReactNode {
     e.preventDefault()
     if (!instance || !serverNameInput.trim() || !serverIpInput.trim()) return
 
+    const targetId = instance.id
     const trimmedName = serverNameInput.trim()
     const trimmedIp = serverIpInput.trim()
 
     try {
       if (serverDialogMode === 'add') {
         await addServer.mutateAsync({
-          instanceId: instance.id,
+          instanceId: targetId,
           name: trimmedName,
           ip: trimmedIp,
           resourcePackPolicy: serverResourcePackInput,
           hideFromHome: serverHideFromHomeInput,
         })
         pushToast(t('instance.serverAddedToast', { name: trimmedName }), 'info')
+        if (!isMountedRef.current || activeInstanceIdRef.current !== targetId) return
         autoPingedIpsRef.current.add(trimmedIp)
         void pingSingleServer(trimmedIp)
       } else {
         await editServer.mutateAsync({
-          instanceId: instance.id,
+          instanceId: targetId,
           oldIp: editingOldIp,
           name: trimmedName,
           newIp: trimmedIp,
@@ -963,6 +980,16 @@ export function InstanceDetail(): ReactNode {
           hideFromHome: serverHideFromHomeInput,
         })
         pushToast(t('instance.serverEditedToast', { name: trimmedName }), 'info')
+        if (!isMountedRef.current || activeInstanceIdRef.current !== targetId) return
+        if (editingOldIp && editingOldIp !== trimmedIp) {
+          autoPingedIpsRef.current.delete(editingOldIp)
+          setServerStatuses((prev) => {
+            if (!(editingOldIp in prev)) return prev
+            const next = { ...prev }
+            delete next[editingOldIp]
+            return next
+          })
+        }
         autoPingedIpsRef.current.add(trimmedIp)
         void pingSingleServer(trimmedIp)
       }
@@ -974,13 +1001,16 @@ export function InstanceDetail(): ReactNode {
 
   const handleConfirmDeleteServer = async () => {
     if (!instance || !serverDeleteTarget) return
+    const targetId = instance.id
     try {
       await removeServer.mutateAsync({
-        instanceId: instance.id,
+        instanceId: targetId,
         ip: serverDeleteTarget.ip,
       })
       pushToast(t('instance.serverDeletedToast', { name: serverDeleteTarget.name }), 'info')
-      setServerDeleteTarget(null)
+      if (isMountedRef.current && activeInstanceIdRef.current === targetId) {
+        setServerDeleteTarget(null)
+      }
     } catch (error) {
       pushToast(errorMessage(error, t('error.unknown')), 'error')
     }
@@ -1039,21 +1069,20 @@ export function InstanceDetail(): ReactNode {
           <GlassButton
             variant="outline"
             icon={<FolderOpen size={14} aria-hidden />}
-            onClick={() => {
-              void invoke('instances:openFolder', { id: instance.id }).catch(() => undefined)
-            }}
+            onClick={() => handleOpenFolder()}
             title={t('instances.openFolder')}
           >
             {t('instances.openFolder')}
           </GlassButton>
+          {(isGameRunning || launchTaskId !== null) && launchInstanceId === instance.id ? (
+            <GlassButton variant="danger" onClick={handleStopGame}>
+              {t('home.stop')}
+            </GlassButton>
+          ) : null}
           <GlassButton
             variant="primary"
             icon={<Play size={14} aria-hidden />}
-            disabled={
-              launchTaskId !== null ||
-              !instance.minecraftVersion ||
-              isGameRunning
-            }
+            disabled={isAnyLaunchBusy || !instance.minecraftVersion}
             onClick={() => void handleLaunch()}
           >
             {isGameRunning && launchInstanceId === instance.id
@@ -1269,6 +1298,7 @@ export function InstanceDetail(): ReactNode {
               <GlassButton
                 variant="ghost"
                 icon={<Trash2 size={14} aria-hidden />}
+                disabled={(isGameRunning || launchTaskId !== null) && launchInstanceId === instance.id}
                 onClick={() => setDeleteOpen(true)}
                 data-testid="instance-delete-button"
               >
@@ -1392,6 +1422,7 @@ export function InstanceDetail(): ReactNode {
               </div>
             ) : filteredMods.length > 25 ? (
               <VirtualizedContentList
+                instanceId={instance.id}
                 items={filteredMods}
                 updatesMap={updatesMap}
                 icon={<Puzzle size={16} aria-hidden />}
@@ -1413,12 +1444,17 @@ export function InstanceDetail(): ReactNode {
                   const update = updatesMap.get(`${entry.provider}:${entry.projectId}`)
                   return (
                     <li
-                      key={`${entry.provider}:${entry.projectId}`}
+                      key={`${entry.provider}:${entry.projectId}:${entry.worldFolder ?? ''}:${entry.fileName}`}
                       className={`${styles.contentRow} ${entry.disabled ? styles.contentRowDisabled : ''}`}
                     >
                       <div className={styles.itemDetails}>
                         <div className={`${styles.itemIcon} ${entry.disabled ? styles.itemIconDisabled : ''}`}>
-                          <Puzzle size={16} aria-hidden />
+                          <ContentEntryIcon
+                            entry={entry}
+                            instanceId={instance.id}
+                            size={38}
+                            fallback={<Puzzle size={16} aria-hidden />}
+                          />
                         </div>
                         <div className={styles.itemText}>
                           <div className={styles.contentTitleRow}>
@@ -1593,7 +1629,16 @@ export function InstanceDetail(): ReactNode {
                     <li key={world.folder} className={styles.contentRow}>
                       <div className={styles.itemDetails}>
                         <div className={styles.itemIcon}>
-                          <Globe size={16} aria-hidden />
+                          {contentEntry ? (
+                            <ContentEntryIcon
+                              entry={contentEntry}
+                              instanceId={instance.id}
+                              size={38}
+                              fallback={<Globe size={16} aria-hidden />}
+                            />
+                          ) : (
+                            <Globe size={16} aria-hidden />
+                          )}
                         </div>
                         <div className={styles.itemText}>
                           <div className={styles.contentTitleRow}>
@@ -1618,6 +1663,7 @@ export function InstanceDetail(): ReactNode {
                             handleRemoveContentEntry(
                               contentEntry.provider,
                               contentEntry.projectId,
+                              contentEntry.worldFolder ?? undefined,
                             )
                           }
                           aria-label={t('instance.contentRemove')}
@@ -1749,17 +1795,12 @@ export function InstanceDetail(): ReactNode {
                     <li key={`${server.ip}-${idx}`} className={styles.serverCardRow}>
                       <div className={styles.serverLeftSection}>
                         <div className={styles.serverIconBox}>
-                          {resolvedIcon ? (
-                            <img
-                              src={resolvedIcon}
-                              alt=""
-                              className={styles.serverFaviconLarge}
-                              width={48}
-                              height={48}
-                            />
-                          ) : (
-                            <Server size={22} aria-hidden />
-                          )}
+                          <ServerFavicon
+                            icon={resolvedIcon}
+                            size={48}
+                            fallbackSize={22}
+                            className={styles.serverFaviconLarge}
+                          />
                         </div>
 
                         <div className={styles.serverInfoCol}>
@@ -1829,7 +1870,10 @@ export function InstanceDetail(): ReactNode {
                           </div>
 
                           <span className={styles.serverSubLine}>
-                            {t('instance.serverNotPlayedYet')}
+                            {server.ip}
+                            {isOnline && typeof pingData?.latencyMs === 'number'
+                              ? ` · ${pingData.latencyMs}ms`
+                              : ''}
                           </span>
                         </div>
                       </div>
@@ -1849,11 +1893,7 @@ export function InstanceDetail(): ReactNode {
                         <button
                           type="button"
                           className={styles.serverPlayBtn}
-                          disabled={
-                            launchTaskId !== null ||
-                            !instance.minecraftVersion ||
-                            isGameRunning
-                          }
+                          disabled={isAnyLaunchBusy || !instance.minecraftVersion}
                           onClick={() => void handleLaunch(server.ip)}
                         >
                           <Play size={15} aria-hidden />
@@ -2044,10 +2084,18 @@ export function InstanceDetail(): ReactNode {
                     (u) => u.projectId === entry.projectId && u.provider === entry.provider,
                   )
                   return (
-                    <li key={`${entry.provider}:${entry.projectId}`} className={styles.contentRow}>
+                    <li
+                      key={`${entry.provider}:${entry.projectId}:${entry.worldFolder ?? ''}:${entry.fileName}`}
+                      className={styles.contentRow}
+                    >
                       <div className={styles.itemDetails}>
                         <div className={styles.itemIcon}>
-                          <Palette size={16} aria-hidden />
+                          <ContentEntryIcon
+                            entry={entry}
+                            instanceId={instance.id}
+                            size={38}
+                            fallback={<Palette size={16} aria-hidden />}
+                          />
                         </div>
                         <div className={styles.itemText}>
                           <div className={styles.contentTitleRow}>
@@ -2216,10 +2264,18 @@ export function InstanceDetail(): ReactNode {
                     (u) => u.projectId === entry.projectId && u.provider === entry.provider,
                   )
                   return (
-                    <li key={`${entry.provider}:${entry.projectId}`} className={styles.contentRow}>
+                    <li
+                      key={`${entry.provider}:${entry.projectId}:${entry.worldFolder ?? ''}:${entry.fileName}`}
+                      className={styles.contentRow}
+                    >
                       <div className={styles.itemDetails}>
                         <div className={styles.itemIcon}>
-                          <Sun size={16} aria-hidden />
+                          <ContentEntryIcon
+                            entry={entry}
+                            instanceId={instance.id}
+                            size={38}
+                            fallback={<Sun size={16} aria-hidden />}
+                          />
                         </div>
                         <div className={styles.itemText}>
                           <div className={styles.contentTitleRow}>
@@ -2372,10 +2428,18 @@ export function InstanceDetail(): ReactNode {
                     (u) => u.projectId === entry.projectId && u.provider === entry.provider,
                   )
                   return (
-                    <li key={`${entry.provider}:${entry.projectId}`} className={styles.contentRow}>
+                    <li
+                      key={`${entry.provider}:${entry.projectId}:${entry.worldFolder ?? ''}:${entry.fileName}`}
+                      className={styles.contentRow}
+                    >
                       <div className={styles.itemDetails}>
                         <div className={styles.itemIcon}>
-                          <FileCode size={16} aria-hidden />
+                          <ContentEntryIcon
+                            entry={entry}
+                            instanceId={instance.id}
+                            size={38}
+                            fallback={<FileCode size={16} aria-hidden />}
+                          />
                         </div>
                         <div className={styles.itemText}>
                           <div className={styles.contentTitleRow}>

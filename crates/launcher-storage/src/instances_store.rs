@@ -151,6 +151,10 @@ impl InstancesStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Instance, LauncherErrorPayload> {
+        self.get_unlocked(id)
+    }
+
+    fn get_unlocked(&self, id: &str) -> Result<Instance, LauncherErrorPayload> {
         validate_instance_id(id)?;
         let instance_dir = launcher_security::safe_subpath(&self.paths.instances_dir, id)?;
         let instance_file = launcher_security::safe_subpath(&instance_dir, "instance.json")?;
@@ -272,8 +276,23 @@ impl InstancesStore {
         self.create_locked(req)
     }
 
-    pub fn update(&self, mut instance: Instance) -> Result<(), LauncherErrorPayload> {
+    pub fn update(&self, instance: Instance) -> Result<(), LauncherErrorPayload> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.update_locked(instance)
+    }
+
+    pub fn update_with<F>(&self, id: &str, f: F) -> Result<Instance, LauncherErrorPayload>
+    where
+        F: FnOnce(&mut Instance) -> Result<(), LauncherErrorPayload>,
+    {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut instance = self.get_unlocked(id)?;
+        f(&mut instance)?;
+        self.update_locked(instance.clone())?;
+        Ok(instance)
+    }
+
+    fn update_locked(&self, mut instance: Instance) -> Result<(), LauncherErrorPayload> {
         validate_instance_id(&instance.id)?;
         instance.icon_url = sanitize_instance_icon_url(instance.icon_url)?;
         let instance_dir =
@@ -526,5 +545,39 @@ mod tests {
 
         inst.icon_url = Some("javascript:alert(1)".to_string());
         assert!(store.update(inst.clone()).is_err());
+    }
+
+    #[test]
+    fn test_update_with_atomic_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = launcher_platform::DataPaths::new(temp.path());
+        let store = InstancesStore::new(paths);
+
+        let created = store
+            .create(CreateInstanceRequest {
+                name: "AtomicTest".to_string(),
+                minecraft_version: "1.21.4".to_string(),
+                loader: launcher_types::LoaderSpec {
+                    loader_type: launcher_types::LoaderType::Vanilla,
+                    version: None,
+                },
+            })
+            .unwrap();
+
+        let updated = store
+            .update_with(&created.id, |inst| {
+                inst.name = "AtomicUpdated".to_string();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(updated.name, "AtomicUpdated");
+        assert_eq!(store.get(&created.id).unwrap().name, "AtomicUpdated");
+
+        let aborted: Result<Instance, _> = store.update_with(&created.id, |inst| {
+            inst.name = "ShouldNotPersist".to_string();
+            Err(LauncherErrorPayload::invalid_input("abort"))
+        });
+        assert!(aborted.is_err());
+        assert_eq!(store.get(&created.id).unwrap().name, "AtomicUpdated");
     }
 }

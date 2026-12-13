@@ -246,6 +246,7 @@ pub fn create_argfile(args: &[String], target_dir: &Path) -> Result<PathBuf, Lau
 
     let mut file = launcher_security::safe_create_new_file(&argfile_path, true)?;
     if let Err(e) = file.write_all(content.as_bytes()) {
+        drop(file);
         let _ = fs::remove_file(&argfile_path);
         return Err(LauncherErrorPayload::file_system(format!(
             "Gagal menulis argfile: {}",

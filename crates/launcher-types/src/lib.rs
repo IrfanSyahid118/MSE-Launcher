@@ -137,6 +137,10 @@ pub enum InstallMode {
     Portable,
 }
 
+fn default_can_auto_install() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheckResult {
@@ -144,6 +148,8 @@ pub struct UpdateCheckResult {
     pub latest_version: String,
     pub update_available: bool,
     pub install_mode: InstallMode,
+    #[serde(default = "default_can_auto_install")]
+    pub can_auto_install: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

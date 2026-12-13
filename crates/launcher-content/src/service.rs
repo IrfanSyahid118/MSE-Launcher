@@ -16,18 +16,21 @@ use launcher_types::{
 };
 
 use crate::curseforge::{
-    get_curseforge_project_with_base, list_curseforge_versions_with_base,
-    search_curseforge_with_base, to_content_version as cf_to_version, API_BASE as CF_API_BASE,
+    get_curseforge_project_icons_batch_with_base, get_curseforge_project_with_base,
+    list_curseforge_versions_with_base, search_curseforge_with_base,
+    to_content_version as cf_to_version, API_BASE as CF_API_BASE,
 };
 use crate::modrinth::{
-    get_modrinth_project, list_modrinth_versions, search_modrinth,
+    get_modrinth_project, get_modrinth_project_icons_batch_with_base, list_modrinth_versions,
+    resolve_modrinth_versions_by_sha1_with_base, search_modrinth,
     to_content_version as mr_to_version, API_BASE as MR_API_BASE,
 };
 use crate::plan::build_install_plan_with_bases;
 
 pub fn builtin_curseforge_proxy_url() -> Option<String> {
     option_env!("MCLAUNCHER_DEFAULT_CF_PROXY")
-        .or(option_env!("CURSEFORGE_PROXY_URL"))
+        .filter(|s| !s.trim().is_empty())
+        .or(option_env!("CURSEFORGE_PROXY_URL").filter(|s| !s.trim().is_empty()))
         .and_then(normalize_curseforge_proxy_url)
 }
 
@@ -200,6 +203,7 @@ impl ContentService {
         }
     }
 
+    #[cfg(test)]
     pub fn set_curseforge_key(
         &self,
         key: Option<&str>,
@@ -211,38 +215,6 @@ impl ContentService {
             self.secrets.delete_sync("curseforgeApiKey")?;
         }
         self.remove_legacy_curseforge_key_from_integrations()?;
-
-        Ok(self.integrations_status())
-    }
-
-    pub fn set_azure_client_id(
-        &self,
-        id: Option<&str>,
-    ) -> Result<IntegrationsStatus, LauncherErrorPayload> {
-        let file = self.integrations_file();
-        let trimmed = id.map(|s| s.trim()).filter(|s| !s.is_empty());
-
-        let mut current: serde_json::Value = if file.exists() {
-            fs::read_to_string(&file)
-                .ok()
-                .and_then(|c| serde_json::from_str(&c).ok())
-                .unwrap_or_else(|| serde_json::json!({}))
-        } else {
-            serde_json::json!({})
-        };
-
-        if let Some(obj) = current.as_object_mut() {
-            if let Some(val) = trimmed {
-                obj.insert(
-                    "msClientId".to_string(),
-                    serde_json::Value::String(val.to_string()),
-                );
-            } else {
-                obj.remove("msClientId");
-            }
-        }
-
-        launcher_storage::write_json_atomic(&file, &current)?;
 
         Ok(self.integrations_status())
     }
@@ -363,6 +335,156 @@ impl ContentService {
                 get_curseforge_project_with_base(&self.http, &api_base, &key, project_id).await
             }
         }
+    }
+
+    pub async fn resolve_instance_icons(
+        &self,
+        instance_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, LauncherErrorPayload> {
+        let cf_base = self.curseforge_api_base();
+        self.resolve_instance_icons_with_bases(instance_id, MR_API_BASE, &cf_base)
+            .await
+    }
+
+    pub(crate) async fn resolve_instance_icons_with_bases(
+        &self,
+        instance_id: &str,
+        modrinth_base: &str,
+        curseforge_base: &str,
+    ) -> Result<std::collections::HashMap<String, String>, LauncherErrorPayload> {
+        validate_instance_id(instance_id)?;
+        let instance = self.instances.get(instance_id)?;
+        let mc_dir = launcher_security::safe_subpath(&self.paths.instances_dir, &instance.id)?
+            .join("minecraft");
+
+        let mut resolved = std::collections::HashMap::<String, String>::new();
+        let entries: Vec<InstanceContentEntry> = instance
+            .content
+            .into_iter()
+            .filter(|e| !matches!(e.content_type, ContentType::Modpack | ContentType::World))
+            .collect();
+        if entries.is_empty() {
+            return Ok(resolved);
+        }
+
+        let mut mr_direct_ids = Vec::<String>::new();
+        let mut mr_hash_candidates = Vec::<(usize, String)>::new();
+        let mut mr_missing_hash_indices = Vec::<usize>::new();
+        let mut cf_ids = Vec::<u64>::new();
+
+        for (idx, entry) in entries.iter().enumerate() {
+            match entry.provider {
+                ContentProviderId::Modrinth => {
+                    let pid = entry.project_id.trim();
+                    if is_valid_modrinth_project_id(pid) {
+                        mr_direct_ids.push(pid.to_string());
+                    } else {
+                        let sha1 = entry.sha1.trim().to_ascii_lowercase();
+                        if sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            mr_hash_candidates.push((idx, sha1));
+                        } else {
+                            mr_missing_hash_indices.push(idx);
+                        }
+                    }
+                }
+                ContentProviderId::Curseforge => {
+                    if let Ok(id) = entry.project_id.trim().parse::<u64>() {
+                        if id > 0 {
+                            cf_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !mr_missing_hash_indices.is_empty() {
+            let paths_for_hash: Vec<(usize, PathBuf)> = mr_missing_hash_indices
+                .iter()
+                .filter_map(|&idx| {
+                    resolve_entry_disk_path(&mc_dir, &entries[idx]).map(|p| (idx, p))
+                })
+                .collect();
+            let computed = tokio::task::spawn_blocking(move || {
+                paths_for_hash
+                    .into_iter()
+                    .filter_map(|(idx, p)| compute_file_sha1_hex(&p).map(|h| (idx, h)))
+                    .collect::<Vec<(usize, String)>>()
+            })
+            .await
+            .unwrap_or_default();
+            mr_hash_candidates.extend(computed);
+        }
+
+        let sha1_list: Vec<String> = mr_hash_candidates.iter().map(|(_, h)| h.clone()).collect();
+        let sha1_to_project =
+            resolve_modrinth_versions_by_sha1_with_base(&self.http, modrinth_base, &sha1_list)
+                .await
+                .unwrap_or_default();
+
+        let mut entry_mr_project: std::collections::HashMap<usize, String> =
+            std::collections::HashMap::new();
+        for (idx, sha1) in &mr_hash_candidates {
+            if let Some(pid) = sha1_to_project.get(sha1) {
+                mr_direct_ids.push(pid.clone());
+                entry_mr_project.insert(*idx, pid.clone());
+            }
+        }
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.provider == ContentProviderId::Modrinth
+                && is_valid_modrinth_project_id(entry.project_id.trim())
+            {
+                entry_mr_project.insert(idx, entry.project_id.trim().to_string());
+            }
+        }
+
+        let mr_icons =
+            get_modrinth_project_icons_batch_with_base(&self.http, modrinth_base, &mr_direct_ids)
+                .await
+                .unwrap_or_default();
+
+        let cf_key = self.curseforge_api_key();
+        let cf_icons = get_curseforge_project_icons_batch_with_base(
+            &self.http,
+            curseforge_base,
+            &cf_key,
+            &cf_ids,
+        )
+        .await
+        .unwrap_or_default();
+
+        let mut fallback_paths = Vec::<(usize, PathBuf)>::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            let key = content_entry_icon_key(entry);
+            let remote_icon = match entry.provider {
+                ContentProviderId::Modrinth => {
+                    entry_mr_project.get(&idx).and_then(|pid| mr_icons.get(pid))
+                }
+                ContentProviderId::Curseforge => cf_icons.get(entry.project_id.trim()),
+            };
+            if let Some(url) = remote_icon {
+                resolved.insert(key, url.clone());
+            } else if let Some(path) = resolve_entry_disk_path(&mc_dir, entry) {
+                fallback_paths.push((idx, path));
+            }
+        }
+
+        if !fallback_paths.is_empty() {
+            let local_icons = tokio::task::spawn_blocking(move || {
+                fallback_paths
+                    .into_iter()
+                    .filter_map(|(idx, path)| {
+                        extract_archive_icon_data_url(&path).map(|u| (idx, u))
+                    })
+                    .collect::<Vec<(usize, String)>>()
+            })
+            .await
+            .unwrap_or_default();
+            for (idx, data_url) in local_icons {
+                resolved.insert(content_entry_icon_key(&entries[idx]), data_url);
+            }
+        }
+
+        Ok(resolved)
     }
 
     pub async fn versions(
@@ -513,7 +635,7 @@ impl ContentService {
         world_id: Option<&str>,
         cancel_flag: Arc<AtomicBool>,
     ) -> Result<Instance, LauncherErrorPayload> {
-        let mut instance = self.instances.get(instance_id)?;
+        let instance = self.instances.get(instance_id)?;
         let mc_dir = launcher_security::safe_subpath(&self.paths.instances_dir, instance_id)?
             .join("minecraft");
         launcher_security::ensure_descendants_no_symlink(&self.paths.instances_dir, &mc_dir)?;
@@ -559,7 +681,8 @@ impl ContentService {
         let mut created_artifacts: Vec<RollbackArtifact> = Vec::new();
         let mut deferred_removals: Vec<DeferredRemoval> = Vec::new();
 
-        let install_res: Result<(), LauncherErrorPayload> = async {
+        let mut new_entries: Vec<InstanceContentEntry> = Vec::new();
+        let install_res: Result<Instance, LauncherErrorPayload> = async {
             for entry in to_install {
                 check_install_cancelled(&cancel_flag)?;
                 let v = entry.version;
@@ -628,69 +751,99 @@ impl ContentService {
                             .map_err(|e| map_cancel_err(&cancel_flag, e))?;
 
                         check_install_cancelled(&cancel_flag)?;
-                        launcher_archive::extract_zip(&archive_path, &extract_dir, &[])?;
+                        let archive_for_extract = archive_path.clone();
+                        let extract_dir_for_task = extract_dir.clone();
+                        let clean_name_for_task = clean_name.clone();
+                        let target_dir_for_task = target_dir.clone();
+                        let (folder_name, dest_world, backup_world) =
+                            tokio::task::spawn_blocking(move || {
+                                launcher_archive::extract_zip(
+                                    &archive_for_extract,
+                                    &extract_dir_for_task,
+                                    &[],
+                                )?;
 
-                        let world_root = find_world_root(&extract_dir).ok_or_else(|| {
-                            LauncherErrorPayload::invalid_input(
-                                "Arsip world tidak mengandung berkas level.dat yang valid.",
-                            )
-                        })?;
+                                let world_root =
+                                    find_world_root(&extract_dir_for_task).ok_or_else(|| {
+                                        LauncherErrorPayload::invalid_input(
+                                            "Arsip world tidak mengandung berkas level.dat yang valid.",
+                                        )
+                                    })?;
 
-                        let raw_folder_name = if world_root == extract_dir {
-                            Path::new(&clean_name)
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("world")
-                                .to_string()
-                        } else {
-                            world_root
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .ok_or_else(|| {
-                                    LauncherErrorPayload::invalid_input(
-                                        "Nama folder world dalam arsip tidak valid.",
-                                    )
-                                })?
-                                .to_string()
-                        };
+                                let raw_folder_name = if world_root == extract_dir_for_task {
+                                    Path::new(&clean_name_for_task)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or("world")
+                                        .to_string()
+                                } else {
+                                    world_root
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .ok_or_else(|| {
+                                            LauncherErrorPayload::invalid_input(
+                                                "Nama folder world dalam arsip tidak valid.",
+                                            )
+                                        })?
+                                        .to_string()
+                                };
 
-                        let folder_name = Self::safe_filename(&raw_folder_name)?;
-                        let dest_world =
-                            launcher_security::safe_subpath(&target_dir, &folder_name)?;
-                        if dest_world.parent() != Some(target_dir.as_path()) {
-                            return Err(LauncherErrorPayload::invalid_input(
-                                "Folder world tidak valid.",
-                            ));
-                        }
+                                let folder_name = Self::safe_filename(&raw_folder_name)?;
+                                let dest_world = launcher_security::safe_subpath(
+                                    &target_dir_for_task,
+                                    &folder_name,
+                                )?;
+                                if dest_world.parent() != Some(target_dir_for_task.as_path()) {
+                                    return Err(LauncherErrorPayload::invalid_input(
+                                        "Folder world tidak valid.",
+                                    ));
+                                }
 
-                        let backup_world = if fs::symlink_metadata(&dest_world).is_ok() {
-                            let bak_name =
-                                format!("{}.mse-bak-{}", folder_name, uuid::Uuid::new_v4());
-                            let bak_path = launcher_security::safe_subpath(&target_dir, &bak_name)?;
-                            fs::rename(&dest_world, &bak_path).map_err(|e| {
-                                LauncherErrorPayload::file_system(format!(
-                                    "Gagal mencadangkan folder world lama: {}",
+                                let backup_world = if fs::symlink_metadata(&dest_world).is_ok() {
+                                    let bak_name = format!(
+                                        "{}.mse-bak-{}",
+                                        folder_name,
+                                        uuid::Uuid::new_v4()
+                                    );
+                                    let bak_path = launcher_security::safe_subpath(
+                                        &target_dir_for_task,
+                                        &bak_name,
+                                    )?;
+                                    fs::rename(&dest_world, &bak_path).map_err(|e| {
+                                        LauncherErrorPayload::file_system(format!(
+                                            "Gagal mencadangkan folder world lama: {}",
+                                            e
+                                        ))
+                                    })?;
+                                    Some(bak_path)
+                                } else {
+                                    None
+                                };
+
+                                if let Err(err) =
+                                    move_dir_contents_or_rename(&world_root, &dest_world)
+                                {
+                                    if fs::symlink_metadata(&dest_world).is_ok() {
+                                        let _ = launcher_security::safe_remove_dir_all_within(
+                                            &target_dir_for_task,
+                                            &dest_world,
+                                        );
+                                    }
+                                    if let Some(ref bak) = backup_world {
+                                        let _ = fs::rename(bak, &dest_world);
+                                    }
+                                    return Err(err);
+                                }
+                                Ok((folder_name, dest_world, backup_world))
+                            })
+                            .await
+                            .map_err(|e| {
+                                LauncherErrorPayload::internal(format!(
+                                    "Gagal memasang arsip world: {}",
                                     e
                                 ))
-                            })?;
-                            Some(bak_path)
-                        } else {
-                            None
-                        };
-
-                        if let Err(err) = move_dir_contents_or_rename(&world_root, &dest_world) {
-                            if fs::symlink_metadata(&dest_world).is_ok() {
-                                let _ = launcher_security::safe_remove_dir_all_within(
-                                    &target_dir,
-                                    &dest_world,
-                                );
-                            }
-                            if let Some(ref bak) = backup_world {
-                                let _ = fs::rename(bak, &dest_world);
-                            }
-                            return Err(err);
-                        }
+                            })??;
                         Ok((folder_name, dest_world, backup_world))
                     }
                     .await;
@@ -757,13 +910,12 @@ impl ContentService {
                         .map_err(|e| map_cancel_err(&cancel_flag, e))?;
                 }
 
-                if let Some(pos) = instance.content.iter().position(|c| {
+                if let Some(old_entry) = instance.content.iter().find(|c| {
                     c.provider == v.provider
                         && c.project_id == v.project_id
                         && (entry.content_type != ContentType::Datapack
                             || c.world_folder == recorded_world_folder)
                 }) {
-                    let old_entry = instance.content.remove(pos);
                     if entry.content_type == ContentType::World {
                         if old_entry.world_folder != recorded_world_folder {
                             if let Some(ref old_wf) = old_entry.world_folder {
@@ -812,7 +964,7 @@ impl ContentService {
                     }
                 }
 
-                instance.content.push(InstanceContentEntry {
+                new_entries.push(InstanceContentEntry {
                     provider: v.provider,
                     project_id: v.project_id,
                     version_id: v.id,
@@ -824,45 +976,61 @@ impl ContentService {
                 });
             }
 
-            self.instances.update(instance.clone())?;
-            Ok(())
+            let committed = self.instances.update_with(instance_id, move |inst| {
+                for new_entry in &new_entries {
+                    inst.content.retain(|c| {
+                        !(c.provider == new_entry.provider
+                            && c.project_id == new_entry.project_id
+                            && (new_entry.content_type != ContentType::Datapack
+                                || c.world_folder == new_entry.world_folder))
+                    });
+                }
+                inst.content.extend(new_entries);
+                Ok(())
+            })?;
+            Ok(committed)
         }
         .await;
 
-        if let Err(err) = install_res {
-            for artifact in created_artifacts.into_iter().rev() {
-                match artifact {
-                    RollbackArtifact::File { parent, path } => {
-                        let _ = launcher_security::safe_remove_file_within(&parent, &path);
-                    }
-                    RollbackArtifact::Dir { parent, path } => {
-                        let _ = launcher_security::safe_remove_dir_all_within(&parent, &path);
-                    }
-                    RollbackArtifact::RestoreFile {
-                        parent,
-                        original,
-                        backup,
-                    } => {
-                        if fs::symlink_metadata(&original).is_ok() {
-                            let _ = launcher_security::safe_remove_file_within(&parent, &original);
+        let updated_instance = match install_res {
+            Ok(inst) => inst,
+            Err(err) => {
+                for artifact in created_artifacts.into_iter().rev() {
+                    match artifact {
+                        RollbackArtifact::File { parent, path } => {
+                            let _ = launcher_security::safe_remove_file_within(&parent, &path);
                         }
-                        let _ = fs::rename(&backup, &original);
-                    }
-                    RollbackArtifact::RestoreDir {
-                        parent,
-                        original,
-                        backup,
-                    } => {
-                        if fs::symlink_metadata(&original).is_ok() {
-                            let _ =
-                                launcher_security::safe_remove_dir_all_within(&parent, &original);
+                        RollbackArtifact::Dir { parent, path } => {
+                            let _ = launcher_security::safe_remove_dir_all_within(&parent, &path);
                         }
-                        let _ = fs::rename(&backup, &original);
+                        RollbackArtifact::RestoreFile {
+                            parent,
+                            original,
+                            backup,
+                        } => {
+                            if fs::symlink_metadata(&original).is_ok() {
+                                let _ =
+                                    launcher_security::safe_remove_file_within(&parent, &original);
+                            }
+                            let _ = fs::rename(&backup, &original);
+                        }
+                        RollbackArtifact::RestoreDir {
+                            parent,
+                            original,
+                            backup,
+                        } => {
+                            if fs::symlink_metadata(&original).is_ok() {
+                                let _ = launcher_security::safe_remove_dir_all_within(
+                                    &parent, &original,
+                                );
+                            }
+                            let _ = fs::rename(&backup, &original);
+                        }
                     }
                 }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
 
         for removal in deferred_removals {
             match removal {
@@ -875,7 +1043,7 @@ impl ContentService {
             }
         }
 
-        Ok(instance)
+        Ok(updated_instance)
     }
 
     pub fn remove(
@@ -895,19 +1063,25 @@ impl ContentService {
         world_id: Option<&str>,
     ) -> Result<Instance, LauncherErrorPayload> {
         validate_instance_id(instance_id)?;
-        let mut instance = self.instances.get(instance_id)?;
         let inst_dir = launcher_security::safe_subpath(&self.paths.instances_dir, instance_id)?;
         let mc_dir = inst_dir.join("minecraft");
 
         let norm_world = world_id.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(pos) = instance.content.iter().position(|c| {
-            c.provider == provider
-                && c.project_id == project_id
-                && (norm_world.is_none() || c.world_folder.as_deref() == norm_world)
-        }) {
-            let entry = instance.content.remove(pos);
+        let current = self.instances.get(instance_id)?;
+        let target_entry = current
+            .content
+            .iter()
+            .find(|c| {
+                c.provider == provider
+                    && c.project_id == project_id
+                    && (norm_world.is_none() || c.world_folder.as_deref() == norm_world)
+            })
+            .cloned();
+
+        if let Some(ref entry) = target_entry {
             let folder =
                 Self::content_folder(&mc_dir, entry.content_type, entry.world_folder.as_deref())?;
+            launcher_security::ensure_descendants_no_symlink(&self.paths.instances_dir, &folder)?;
 
             if entry.content_type == ContentType::World {
                 if let Some(ref wf) = entry.world_folder {
@@ -922,9 +1096,10 @@ impl ContentService {
             }
 
             let clean_file = launcher_security::validate_single_filename(entry.file_name.trim())?;
-            let file_normal = launcher_security::safe_subpath(&folder, clean_file)?;
+            let base_file = clean_file.strip_suffix(".disabled").unwrap_or(clean_file);
+            let file_normal = launcher_security::safe_subpath(&folder, base_file)?;
             let file_disabled =
-                launcher_security::safe_subpath(&folder, &format!("{clean_file}.disabled"))?;
+                launcher_security::safe_subpath(&folder, &format!("{base_file}.disabled"))?;
 
             if fs::symlink_metadata(&file_normal).is_ok() {
                 launcher_security::safe_remove_file_within(&folder, &file_normal)?;
@@ -932,11 +1107,20 @@ impl ContentService {
             if fs::symlink_metadata(&file_disabled).is_ok() {
                 launcher_security::safe_remove_file_within(&folder, &file_disabled)?;
             }
-
-            self.instances.update(instance.clone())?;
         }
 
-        Ok(instance)
+        let updated_instance = self.instances.update_with(instance_id, |inst| {
+            if let Some(pos) = inst.content.iter().position(|c| {
+                c.provider == provider
+                    && c.project_id == project_id
+                    && (norm_world.is_none() || c.world_folder.as_deref() == norm_world)
+            }) {
+                inst.content.remove(pos);
+            }
+            Ok(())
+        })?;
+
+        Ok(updated_instance)
     }
 
     pub fn toggle(
@@ -947,68 +1131,84 @@ impl ContentService {
         enabled: bool,
     ) -> Result<Instance, LauncherErrorPayload> {
         validate_instance_id(instance_id)?;
-        let mut instance = self.instances.get(instance_id)?;
         let inst_dir = launcher_security::safe_subpath(&self.paths.instances_dir, instance_id)?;
         let mc_dir = inst_dir.join("minecraft");
 
-        if let Some(entry) = instance
+        let current = self.instances.get(instance_id)?;
+        let Some(entry) = current
             .content
-            .iter_mut()
+            .iter()
             .find(|c| c.provider == provider && c.project_id == project_id)
-        {
-            if entry.content_type != ContentType::Mod {
-                return Err(LauncherErrorPayload::invalid_input(
-                    "Hanya mod yang bisa dinonaktifkan.",
-                ));
-            }
-
-            let clean_file = launcher_security::validate_single_filename(entry.file_name.trim())?;
-            let mods_dir = mc_dir.join("mods");
-            launcher_security::ensure_descendants_no_symlink(&self.paths.instances_dir, &mods_dir)?;
-            let normal_path = launcher_security::safe_subpath(&mods_dir, clean_file)?;
-            let disabled_path =
-                launcher_security::safe_subpath(&mods_dir, &format!("{clean_file}.disabled"))?;
-
-            let check_not_symlink = |p: &Path| -> Result<bool, LauncherErrorPayload> {
-                match fs::symlink_metadata(p) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(LauncherErrorPayload::invalid_input(
-                                "Symlink tidak diizinkan pada berkas mod.",
-                            ));
-                        }
-                        Ok(true)
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                    Err(e) => Err(LauncherErrorPayload::file_system(format!(
-                        "Gagal memeriksa berkas mod: {}",
-                        e
-                    ))),
-                }
-            };
-
-            if enabled {
-                if check_not_symlink(&disabled_path)? {
-                    let _ = check_not_symlink(&normal_path)?;
-                    fs::rename(&disabled_path, &normal_path).map_err(|e| {
-                        LauncherErrorPayload::file_system(format!("Gagal mengaktifkan mod: {}", e))
-                    })?;
-                }
-                entry.disabled = Some(false);
-            } else {
-                if check_not_symlink(&normal_path)? {
-                    let _ = check_not_symlink(&disabled_path)?;
-                    fs::rename(&normal_path, &disabled_path).map_err(|e| {
-                        LauncherErrorPayload::file_system(format!("Gagal menonaktifkan mod: {}", e))
-                    })?;
-                }
-                entry.disabled = Some(true);
-            }
-
-            self.instances.update(instance.clone())?;
+        else {
+            return Ok(current);
+        };
+        if entry.content_type != ContentType::Mod {
+            return Err(LauncherErrorPayload::invalid_input(
+                "Hanya mod yang bisa dinonaktifkan.",
+            ));
         }
 
-        Ok(instance)
+        let clean_file = launcher_security::validate_single_filename(entry.file_name.trim())?;
+        let base_file = clean_file.strip_suffix(".disabled").unwrap_or(clean_file);
+        let mods_dir = mc_dir.join("mods");
+        launcher_security::ensure_descendants_no_symlink(&self.paths.instances_dir, &mods_dir)?;
+        let normal_path = launcher_security::safe_subpath(&mods_dir, base_file)?;
+        let disabled_path =
+            launcher_security::safe_subpath(&mods_dir, &format!("{base_file}.disabled"))?;
+
+        let check_not_symlink = |p: &Path| -> Result<bool, LauncherErrorPayload> {
+            match fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(LauncherErrorPayload::invalid_input(
+                            "Symlink tidak diizinkan pada berkas mod.",
+                        ));
+                    }
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(LauncherErrorPayload::file_system(format!(
+                    "Gagal memeriksa berkas mod: {}",
+                    e
+                ))),
+            }
+        };
+
+        let mut renamed_pair: Option<(PathBuf, PathBuf)> = None;
+        if enabled {
+            if check_not_symlink(&disabled_path)? {
+                let _ = check_not_symlink(&normal_path)?;
+                fs::rename(&disabled_path, &normal_path).map_err(|e| {
+                    LauncherErrorPayload::file_system(format!("Gagal mengaktifkan mod: {}", e))
+                })?;
+                renamed_pair = Some((disabled_path, normal_path));
+            }
+        } else if check_not_symlink(&normal_path)? {
+            let _ = check_not_symlink(&disabled_path)?;
+            fs::rename(&normal_path, &disabled_path).map_err(|e| {
+                LauncherErrorPayload::file_system(format!("Gagal menonaktifkan mod: {}", e))
+            })?;
+            renamed_pair = Some((normal_path, disabled_path));
+        }
+
+        match self.instances.update_with(instance_id, |inst| {
+            if let Some(target) = inst
+                .content
+                .iter_mut()
+                .find(|c| c.provider == provider && c.project_id == project_id)
+            {
+                target.disabled = Some(!enabled);
+            }
+            Ok(())
+        }) {
+            Ok(updated) => Ok(updated),
+            Err(e) => {
+                if let Some((src, dst)) = renamed_pair {
+                    let _ = fs::rename(dst, src);
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn worlds(&self, instance_id: &str) -> Result<Vec<SavedWorld>, LauncherErrorPayload> {
@@ -1101,21 +1301,48 @@ impl ContentService {
 
         let results: Vec<Option<ContentUpdateInfo>> = stream::iter(candidates)
             .map(
-                |(provider, project_id, current_version_id, filter)| async move {
-                    let versions = self.versions(provider, &project_id, filter).await.ok()?;
-                    let latest = versions.iter().find(|v| v.download_url.is_some())?;
-                    if latest.id != current_version_id {
-                        Some(ContentUpdateInfo {
-                            provider,
-                            project_id,
-                            current_version_id,
-                            latest_version_id: latest.id.clone(),
-                            latest_version_number: latest.version_number.clone(),
-                            file_name: latest.file_name.clone(),
-                        })
-                    } else {
-                        None
+                |(provider, project_id, current_version_id, mut filter)| async move {
+                    let mut versions = self
+                        .versions(provider, &project_id, filter.clone())
+                        .await
+                        .ok()?;
+                    if versions.is_empty() && filter.loader.as_deref() == Some("quilt") {
+                        filter.loader = Some("fabric".to_string());
+                        versions = self.versions(provider, &project_id, filter).await.ok()?;
                     }
+
+                    let current_published = versions
+                        .iter()
+                        .find(|v| v.id == current_version_id)
+                        .map(|v| v.published_at.as_str());
+
+                    let downloadable = versions.iter().filter(|v| v.download_url.is_some());
+                    let latest = downloadable
+                        .clone()
+                        .find(|v| v.version_type == "release")
+                        .or_else(|| downloadable.clone().find(|v| v.version_type == "beta"))
+                        .or_else(|| versions.iter().find(|v| v.download_url.is_some()))?;
+
+                    if latest.id == current_version_id {
+                        return None;
+                    }
+                    if let Some(cur_pub) = current_published {
+                        if !latest.published_at.is_empty()
+                            && !cur_pub.is_empty()
+                            && !is_timestamp_newer(&latest.published_at, cur_pub)
+                        {
+                            return None;
+                        }
+                    }
+
+                    Some(ContentUpdateInfo {
+                        provider,
+                        project_id,
+                        current_version_id,
+                        latest_version_id: latest.id.clone(),
+                        latest_version_number: latest.version_number.clone(),
+                        file_name: latest.file_name.clone(),
+                    })
                 },
             )
             .buffer_unordered(6)
@@ -1198,6 +1425,26 @@ impl ContentService {
             cancel_flag,
         )
         .await
+    }
+}
+
+fn is_timestamp_newer(candidate: &str, baseline: &str) -> bool {
+    fn normalize_utc(ts: &str) -> Option<(String, String)> {
+        let trimmed = ts.trim();
+        let core = trimmed
+            .strip_suffix('Z')
+            .or_else(|| trimmed.strip_suffix("+00:00"))?;
+        let (sec, frac) = match core.split_once('.') {
+            Some((s, f)) => (s, f),
+            None => (core, ""),
+        };
+        let frac_padded = format!("{:0<9}", &frac[..frac.len().min(9)]);
+        Some((sec.to_string(), frac_padded))
+    }
+
+    match (normalize_utc(candidate), normalize_utc(baseline)) {
+        (Some(c), Some(b)) => c > b,
+        _ => candidate > baseline,
     }
 }
 
@@ -1301,4 +1548,315 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn content_entry_icon_key(entry: &InstanceContentEntry) -> String {
+    let provider = match entry.provider {
+        ContentProviderId::Modrinth => "modrinth",
+        ContentProviderId::Curseforge => "curseforge",
+    };
+    format!("{}:{}:{}", provider, entry.project_id, entry.file_name)
+}
+
+fn is_valid_modrinth_project_id(pid: &str) -> bool {
+    if pid.is_empty() || launcher_security::validate_safe_single_component(pid).is_err() {
+        return false;
+    }
+    let lower = pid.to_ascii_lowercase();
+    !pid.contains('.')
+        && !lower.ends_with(".jar")
+        && !lower.ends_with(".zip")
+        && !lower.ends_with(".disabled")
+}
+
+fn resolve_entry_disk_path(mc_dir: &Path, entry: &InstanceContentEntry) -> Option<PathBuf> {
+    let folder =
+        ContentService::content_folder(mc_dir, entry.content_type, entry.world_folder.as_deref())
+            .ok()?;
+    let clean = launcher_security::validate_single_filename(entry.file_name.trim()).ok()?;
+    let mut candidates = vec![clean.to_string()];
+    if clean.ends_with(".disabled") {
+        candidates.push(clean.trim_end_matches(".disabled").to_string());
+    } else {
+        candidates.push(format!("{clean}.disabled"));
+    }
+    for name in candidates {
+        let Ok(path) = launcher_security::safe_subpath(&folder, &name) else {
+            continue;
+        };
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn compute_file_sha1_hex(path: &Path) -> Option<String> {
+    use sha1::{Digest, Sha1};
+    use std::io::Read;
+
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() > 128 * 1024 * 1024 {
+        return None;
+    }
+    let mut hasher = Sha1::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn extract_archive_icon_data_url(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    const MAX_ICON_BYTES: u64 = 512 * 1024;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+
+    let mut candidate_paths = Vec::<String>::new();
+    if let Some(text) = read_zip_small_text(&mut archive, "fabric.mod.json") {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+            match json.get("icon") {
+                Some(serde_json::Value::String(s)) => candidate_paths.push(s.clone()),
+                Some(serde_json::Value::Object(map)) => {
+                    let mut pairs: Vec<(u32, &str)> = map
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.parse::<u32>().unwrap_or(0), v.as_str()?)))
+                        .collect();
+                    pairs.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    for (_, p) in pairs {
+                        candidate_paths.push(p.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(text) = read_zip_small_text(&mut archive, "quilt.mod.json") {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(s) = json
+                .pointer("/quilt_loader/metadata/icon")
+                .and_then(|v| v.as_str())
+            {
+                candidate_paths.push(s.to_string());
+            }
+        }
+    }
+    for toml_name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
+        if let Some(text) = read_zip_small_text(&mut archive, toml_name) {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("logoFile") {
+                    if let Some((_, val)) = rest.split_once('=') {
+                        let cleaned = val
+                            .split('#')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'');
+                        if !cleaned.is_empty() {
+                            candidate_paths.push(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidate_paths.extend([
+        "pack.png".to_string(),
+        "icon.png".to_string(),
+        "logo.png".to_string(),
+    ]);
+
+    for raw_name in candidate_paths {
+        let entry_name = raw_name
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches('/');
+        if entry_name.is_empty() || entry_name.contains("..") {
+            continue;
+        }
+        let Ok(mut zf) = archive.by_name(entry_name) else {
+            continue;
+        };
+        if zf.is_dir() || zf.size() == 0 || zf.size() > MAX_ICON_BYTES {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(zf.size() as usize);
+        if (&mut zf)
+            .take(MAX_ICON_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        if bytes.len() > MAX_ICON_BYTES as usize {
+            continue;
+        }
+        let Some(mime) = detect_image_mime(&bytes) else {
+            continue;
+        };
+        return Some(format!(
+            "data:{mime};base64,{}",
+            launcher_security::encode_base64(&bytes)
+        ));
+    }
+    None
+}
+
+fn read_zip_small_text(archive: &mut zip::ZipArchive<fs::File>, name: &str) -> Option<String> {
+    use std::io::Read;
+
+    let mut entry = archive.by_name(name).ok()?;
+    if entry.is_dir() || entry.size() > 256 * 1024 {
+        return None;
+    }
+    let mut text = String::new();
+    (&mut entry)
+        .take(256 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use launcher_platform::SecretStore;
+    use launcher_types::{CreateInstanceRequest, LoaderSpec, LoaderType};
+    use std::io::Write;
+
+    #[test]
+    fn test_extract_archive_icon_from_fabric_mod_and_resourcepack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+        let mod_path = tmp.path().join("demo.jar");
+        {
+            let f = fs::File::create(&mod_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opts).unwrap();
+            zw.write_all(br#"{"id":"demo","icon":"assets/demo/icon.png"}"#)
+                .unwrap();
+            zw.start_file("assets/demo/icon.png", opts).unwrap();
+            zw.write_all(png).unwrap();
+            zw.finish().unwrap();
+        }
+        let mod_url = extract_archive_icon_data_url(&mod_path).unwrap();
+        assert!(mod_url.starts_with("data:image/png;base64,"));
+
+        let pack_path = tmp.path().join("pack.zip");
+        {
+            let f = fs::File::create(&pack_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("pack.png", opts).unwrap();
+            zw.write_all(png).unwrap();
+            zw.finish().unwrap();
+        }
+        let pack_url = extract_archive_icon_data_url(&pack_path).unwrap();
+        assert_eq!(pack_url, mod_url);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_instance_icons_uses_sha1_fallback_and_batch_projects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /version_files") {
+                    r#"{"0123456789abcdef0123456789abcdef01234567":{"project_id":"AbCd1234"}}"#
+                } else {
+                    r#"[{"id":"AbCd1234","slug":"demo-mod","icon_url":"https://cdn.modrinth.com/data/AbCd1234/icon.png"}]"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(tmp.path());
+        let instances = InstancesStore::new(paths.clone());
+        let downloader = DownloadManager::new(2);
+        let secrets = SecretStore::new(paths.secrets_file.clone());
+        let service = ContentService::with_http_client(
+            paths.clone(),
+            HttpClient::new_loopback_test(),
+            downloader,
+            instances.clone(),
+            secrets,
+        );
+
+        let mut inst = instances
+            .create(CreateInstanceRequest {
+                name: "FO Test".to_string(),
+                minecraft_version: "1.21.4".to_string(),
+                loader: LoaderSpec {
+                    loader_type: LoaderType::Fabric,
+                    version: Some("0.16.0".to_string()),
+                },
+            })
+            .unwrap();
+        inst.content.push(InstanceContentEntry {
+            provider: ContentProviderId::Modrinth,
+            project_id: "mods/BetterGrassify.jar".to_string(),
+            version_id: "mods/BetterGrassify.jar".to_string(),
+            content_type: ContentType::Mod,
+            file_name: "BetterGrassify.jar".to_string(),
+            sha1: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            world_folder: None,
+            disabled: Some(false),
+        });
+        let inst_id = inst.id.clone();
+        instances.update(inst).unwrap();
+
+        let icons = service
+            .resolve_instance_icons_with_bases(&inst_id, &base_url, &base_url)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(
+            icons.get("modrinth:mods/BetterGrassify.jar:BetterGrassify.jar"),
+            Some(&"https://cdn.modrinth.com/data/AbCd1234/icon.png".to_string())
+        );
+    }
 }

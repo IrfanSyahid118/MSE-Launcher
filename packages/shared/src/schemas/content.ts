@@ -87,6 +87,7 @@ export const contentRemoveRequestSchema = z.object({
   instanceId: instanceIdSchema,
   provider: contentProviderIdSchema,
   projectId: projectIdSchema,
+  worldId: worldFolderSchema.optional(),
 })
 
 export const contentToggleRequestSchema = z.object({

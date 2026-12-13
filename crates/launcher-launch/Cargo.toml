@@ -19,12 +19,12 @@ launcher-security = { path = "../launcher-security" }
 tokio = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 dunce = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 launcher-net = { path = "../launcher-net", features = ["test-http"] }

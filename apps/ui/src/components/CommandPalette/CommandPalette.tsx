@@ -1,16 +1,30 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Command, House, Library, Search, Settings, UserRound } from 'lucide-react'
+import {
+  Camera,
+  Command,
+  Compass,
+  House,
+  Library,
+  Search,
+  Server,
+  Settings,
+  Shirt,
+  Terminal,
+  UserRound,
+} from 'lucide-react'
 import { Dialog } from 'radix-ui'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useNavigate } from 'react-router'
 import { useI18n } from '../../i18n'
+import { useAppStore } from '../../stores/app-store'
 import styles from './CommandPalette.module.css'
 
 interface PaletteCommand {
   id: string
   label: string
-  path: string
+  path?: string
+  action?: () => void
   icon: typeof House
 }
 
@@ -18,41 +32,71 @@ export function CommandPalette(): ReactNode {
   const { t } = useI18n()
   const navigate = useNavigate()
   const reducedMotion = useReducedMotion()
-  const [open, setOpen] = useState(false)
+  const open = useAppStore((state) => state.commandPaletteOpen)
+  const setOpen = useAppStore((state) => state.setCommandPaletteOpen)
+  const openSettingsModal = useAppStore((state) => state.openSettingsModal)
   const [query, setQuery] = useState('')
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
-        setOpen((value) => !value)
+        setOpen(!useAppStore.getState().commandPaletteOpen)
+      } else if ((event.ctrlKey || event.metaKey) && event.key === ',') {
+        event.preventDefault()
+        setOpen(false)
+        openSettingsModal('general')
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [openSettingsModal, setOpen])
 
-  const commands = useMemo<PaletteCommand[]>(() => [
-    { id: 'home', label: t('nav.home'), path: '/', icon: House },
-    { id: 'instances', label: t('nav.instances'), path: '/instances', icon: Library },
-    { id: 'browse', label: t('nav.browse'), path: '/browse', icon: Search },
-    { id: 'accounts', label: t('nav.accounts'), path: '/accounts', icon: UserRound },
-    { id: 'settings', label: t('nav.settings'), path: '/settings', icon: Settings },
-  ], [t])
-  const filtered = commands.filter((item) => item.label.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
+  const commands = useMemo<PaletteCommand[]>(
+    () => [
+      { id: 'home', label: t('nav.home'), path: '/', icon: House },
+      { id: 'mods', label: t('nav.mods'), path: '/browse', icon: Compass },
+      { id: 'servers', label: t('nav.servers'), path: '/servers', icon: Server },
+      { id: 'wardrobe', label: t('nav.wardrobe'), path: '/skins', icon: Shirt },
+      { id: 'instances', label: t('nav.instances'), path: '/instances', icon: Library },
+      { id: 'screenshots', label: t('nav.screenshots'), path: '/screenshots', icon: Camera },
+      { id: 'console', label: t('nav.console'), path: '/console', icon: Terminal },
+      { id: 'accounts', label: t('nav.accounts'), path: '/accounts', icon: UserRound },
+      {
+        id: 'settings',
+        label: t('nav.settings'),
+        action: () => openSettingsModal('general'),
+        icon: Settings,
+      },
+    ],
+    [openSettingsModal, t],
+  )
+  const filtered = commands.filter((item) =>
+    item.label.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+  )
 
   const [activeIndex, setActiveIndex] = useState(0)
 
-  const handleOpenChange = (next: boolean): void => {
-    setOpen(next)
-    if (!next) {
+  useEffect(() => {
+    if (!open) {
       setQuery('')
       setActiveIndex(0)
     }
+  }, [open])
+
+  const activeItem = filtered[activeIndex]
+  const activeOptionId = activeItem ? `cmd-opt-${activeItem.id}` : undefined
+
+  const handleOpenChange = (next: boolean): void => {
+    setOpen(next)
   }
 
   const select = (item: PaletteCommand): void => {
-    navigate(item.path)
+    if (item.action) {
+      item.action()
+    } else if (item.path) {
+      navigate(item.path)
+    }
     handleOpenChange(false)
   }
 
@@ -62,7 +106,12 @@ export function CommandPalette(): ReactNode {
         {open ? (
           <Dialog.Portal forceMount>
             <Dialog.Overlay forceMount asChild>
-              <motion.div className={styles.overlay} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} />
+              <motion.div
+                className={styles.overlay}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+              />
             </Dialog.Overlay>
             <Dialog.Content forceMount asChild aria-describedby={undefined}>
               <motion.section
@@ -100,20 +149,37 @@ export function CommandPalette(): ReactNode {
                     }}
                     placeholder={t('command.searchPlaceholder')}
                     aria-label={t('command.searchAria')}
+                    aria-activedescendant={activeOptionId}
                   />
                   <kbd>Esc</kbd>
                 </div>
                 <div className={styles.list} role="listbox" aria-label={t('command.title')}>
-                  {filtered.length ? filtered.map((item, idx) => {
-                    const Icon = item.icon
-                    const isSelected = idx === activeIndex
-                    return <button key={item.id} type="button" role="option" aria-selected={isSelected} className={styles.item} onClick={() => select(item)}>
-                      <Icon size={17} aria-hidden />
-                      <span>{item.label}</span>
-                    </button>
-                  }) : <p className={styles.empty}>{t('command.empty')}</p>}
+                  {filtered.length ? (
+                    filtered.map((item, idx) => {
+                      const Icon = item.icon
+                      const isSelected = idx === activeIndex
+                      return (
+                        <button
+                          key={item.id}
+                          id={`cmd-opt-${item.id}`}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          className={styles.item}
+                          onClick={() => select(item)}
+                        >
+                          <Icon size={17} aria-hidden />
+                          <span>{item.label}</span>
+                        </button>
+                      )
+                    })
+                  ) : (
+                    <p className={styles.empty}>{t('command.empty')}</p>
+                  )}
                 </div>
-                <footer className={styles.footer}><Command size={13} aria-hidden /> <span>{t('command.shortcutHint')}</span></footer>
+                <footer className={styles.footer}>
+                  <Command size={13} aria-hidden /> <span>{t('command.shortcutHint')}</span>
+                </footer>
               </motion.section>
             </Dialog.Content>
           </Dialog.Portal>

@@ -32,6 +32,8 @@ interface BodyPartMeshes {
   modelRoot: THREE.Group
 }
 
+const SHARED_TEXTURE_LOADER = new THREE.TextureLoader()
+
 const EMPTY_MATERIAL = new THREE.MeshBasicMaterial({
   transparent: true,
   opacity: 0,
@@ -69,14 +71,12 @@ function createBoxMaterials(
   },
   isOverlay = false,
 ): THREE.Material[] {
-  const textureLoader = new THREE.TextureLoader()
-
   const makeMat = (url?: string): THREE.Material => {
     if (!url) {
       return EMPTY_MATERIAL
     }
 
-    const texture = textureLoader.load(url)
+    const texture = SHARED_TEXTURE_LOADER.load(url)
     texture.magFilter = THREE.NearestFilter
     texture.minFilter = THREE.NearestFilter
     texture.generateMipmaps = false
@@ -150,11 +150,14 @@ export function MinecraftSkinViewer3D({
   }, [zoom])
 
   useEffect(() => {
-    if (viewBack) {
-      targetYawRef.current = Math.PI - 0.35
-    } else {
-      targetYawRef.current = -0.4
+    const nextTarget = viewBack ? Math.PI - 0.35 : -0.4
+    const twoPi = Math.PI * 2
+    let delta = ((nextTarget - currentYawRef.current) % twoPi + twoPi) % twoPi
+    if (delta > Math.PI) {
+      delta -= twoPi
     }
+    currentYawRef.current = nextTarget - delta
+    targetYawRef.current = nextTarget
   }, [viewBack])
 
   const isDraggingRef = useRef(false)
@@ -194,13 +197,13 @@ export function MinecraftSkinViewer3D({
 
   useEffect(() => {
     let active = true
-    void extractSkinFaces(resolvedSkinUrl).then((res) => {
+    void extractSkinFaces(resolvedSkinUrl, isSlim).then((res) => {
       if (active) {
         if (res) {
           setSkinData(res)
           setDetectedSlim(res.isSlim)
         } else {
-          void extractSkinFaces(getSteveSkinDataUrl()).then((fallbackRes) => {
+          void extractSkinFaces(getSteveSkinDataUrl(), isSlim).then((fallbackRes) => {
             if (active && fallbackRes) {
               setSkinData(fallbackRes)
               setDetectedSlim(fallbackRes.isSlim)
@@ -212,7 +215,7 @@ export function MinecraftSkinViewer3D({
     return () => {
       active = false
     }
-  }, [resolvedSkinUrl])
+  }, [resolvedSkinUrl, isSlim])
 
   useEffect(() => {
     let active = true
@@ -292,18 +295,7 @@ export function MinecraftSkinViewer3D({
           cancelAnimationFrame(animFrameIdRef.current)
           animFrameIdRef.current = null
         }
-        if (bodyPartsRef.current) {
-          scene.remove(bodyPartsRef.current.modelRoot)
-          disposeModel(bodyPartsRef.current.modelRoot)
-          bodyPartsRef.current = null
-        }
-        renderer.dispose()
-        rendererRef.current = null
-        cameraRef.current = null
-        sceneRef.current = null
-        // Detach the dead canvas so the underlying 2D preview becomes visible.
-        canvas.remove()
-        canvasRef.current = null
+        canvas.style.display = 'none'
         setWebglFailed(true)
       }, 1500)
     }
@@ -314,6 +306,7 @@ export function MinecraftSkinViewer3D({
         lostTimerRef.current = null
       }
       if (rendererRef.current !== null) {
+        canvas.style.display = 'block'
         setWebglFailed(false)
       }
     }
@@ -346,6 +339,7 @@ export function MinecraftSkinViewer3D({
       }
       if (bodyPartsRef.current) {
         scene.remove(bodyPartsRef.current.modelRoot)
+        disposeModel(bodyPartsRef.current.modelRoot)
         bodyPartsRef.current = null
       }
       renderer.dispose()
@@ -627,9 +621,22 @@ export function MinecraftSkinViewer3D({
   useEffect(() => {
     if (!isRenderable || webglFailed) return
     let animId: number | null = null
-    const reducedMotion =
+    let reducedMotion =
       document.documentElement.dataset['motion'] === 'reduced' ||
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+    const motionObserver =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => {
+            reducedMotion =
+              document.documentElement.dataset['motion'] === 'reduced' ||
+              window.matchMedia('(prefers-reduced-motion: reduce)').matches
+          })
+        : null
+    motionObserver?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-motion'],
+    })
 
     const animate = (): void => {
       if (document.hidden || webglFailed) {
@@ -705,6 +712,7 @@ export function MinecraftSkinViewer3D({
     document.addEventListener('visibilitychange', onVisibilityChange)
 
     return () => {
+      motionObserver?.disconnect()
       document.removeEventListener('visibilitychange', onVisibilityChange)
       if (animId !== null) {
         cancelAnimationFrame(animId)

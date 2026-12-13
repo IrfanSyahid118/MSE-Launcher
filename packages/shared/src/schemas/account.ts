@@ -5,9 +5,9 @@ export const accountTypeSchema = z.enum(['microsoft', 'offline'])
 export const usernameSchema = z
   .string()
   .trim()
-  .min(1, 'Username tidak boleh kosong.')
-  .max(24, 'Username maksimal 24 karakter.')
-  .regex(/^[A-Za-z0-9_-]+$/, 'Username hanya boleh huruf, angka, garis bawah, atau tanda hubung.')
+  .min(3, 'Username minimal 3 karakter.')
+  .max(16, 'Username maksimal 16 karakter.')
+  .regex(/^[A-Za-z0-9_]+$/, 'Username hanya boleh huruf, angka, dan garis bawah (_).')
 
 export const accountCapeSchema = z.object({
   id: z.string(),

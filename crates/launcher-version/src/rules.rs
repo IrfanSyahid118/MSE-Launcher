@@ -55,6 +55,36 @@ pub fn is_rule_matching_os(rule: &MojangRule, current_os: &str, current_arch: &s
     is_rule_matching_with_features(rule, current_os, current_arch, host_os_version(), None)
 }
 
+fn normalize_os_name(os: &str) -> &str {
+    if os.eq_ignore_ascii_case("macos") || os.eq_ignore_ascii_case("osx") {
+        "osx"
+    } else if os.eq_ignore_ascii_case("windows") {
+        "windows"
+    } else if os.eq_ignore_ascii_case("linux") {
+        "linux"
+    } else {
+        os
+    }
+}
+
+fn normalize_arch_name(arch: &str) -> &str {
+    if arch.eq_ignore_ascii_case("x64")
+        || arch.eq_ignore_ascii_case("x86_64")
+        || arch.eq_ignore_ascii_case("amd64")
+    {
+        "x64"
+    } else if arch.eq_ignore_ascii_case("arm64") || arch.eq_ignore_ascii_case("aarch64") {
+        "arm64"
+    } else if arch.eq_ignore_ascii_case("x86")
+        || arch.eq_ignore_ascii_case("i386")
+        || arch.eq_ignore_ascii_case("i686")
+    {
+        "x86"
+    } else {
+        arch
+    }
+}
+
 pub fn is_rule_matching_with_features(
     rule: &MojangRule,
     current_os: &str,
@@ -64,13 +94,13 @@ pub fn is_rule_matching_with_features(
 ) -> bool {
     if let Some(ref os) = rule.os {
         if let Some(ref name) = os.name {
-            if !name.eq_ignore_ascii_case(current_os) {
+            if !normalize_os_name(name).eq_ignore_ascii_case(normalize_os_name(current_os)) {
                 return false;
             }
         }
 
         if let Some(ref arch) = os.arch {
-            if !arch.eq_ignore_ascii_case(current_arch) {
+            if !normalize_arch_name(arch).eq_ignore_ascii_case(normalize_arch_name(current_arch)) {
                 return false;
             }
         }
@@ -210,5 +240,32 @@ mod tests {
             "10.0",
             Some(&HashMap::from([("is_demo_user".to_string(), true)]))
         ));
+    }
+
+    #[test]
+    fn test_rule_os_and_arch_aliases() {
+        let x64_rule = vec![MojangRule {
+            action: "allow".to_string(),
+            os: Some(MojangRuleOs {
+                name: Some("macos".to_string()),
+                arch: Some("aarch64".to_string()),
+                version: None,
+            }),
+            features: None,
+        }];
+        assert!(is_library_allowed(Some(&x64_rule), "osx", "arm64"));
+        assert!(!is_library_allowed(Some(&x64_rule), "osx", "x64"));
+
+        let win_x64_rule = vec![MojangRule {
+            action: "allow".to_string(),
+            os: Some(MojangRuleOs {
+                name: Some("windows".to_string()),
+                arch: Some("x86_64".to_string()),
+                version: None,
+            }),
+            features: None,
+        }];
+        assert!(is_library_allowed(Some(&win_x64_rule), "windows", "x64"));
+        assert!(!is_library_allowed(Some(&win_x64_rule), "windows", "x86"));
     }
 }

@@ -24,6 +24,11 @@ import styles from './Console.module.css'
 type StreamFilter = 'all' | 'stdout' | 'stderr' | 'system'
 type LogSource = 'minecraft' | 'launcher'
 
+function formatLogTime(iso: string): string {
+  const ts = Date.parse(iso)
+  return Number.isNaN(ts) ? iso : new Date(ts).toLocaleTimeString()
+}
+
 export function Console(): ReactNode {
   const { t } = useI18n()
   const gameLines = useAppStore((state) => state.consoleLines)
@@ -32,7 +37,6 @@ export function Console(): ReactNode {
   const setLastLaunchError = useAppStore((state) => state.setLastLaunchError)
   const clearConsole = useAppStore((state) => state.clearConsole)
   const clearLauncherLogs = useAppStore((state) => state.clearLauncherLogs)
-  const setLauncherLogs = useAppStore((state) => state.setLauncherLogs)
   const isRunning = useAppStore((state) => state.isGameRunning)
   const launchTaskId = useAppStore((state) => state.launchTaskId)
   const launchInstanceId = useAppStore((state) => state.launchInstanceId)
@@ -46,30 +50,15 @@ export function Console(): ReactNode {
   const [creatingDiag, setCreatingDiag] = useState(false)
   const [diagReport, setDiagReport] = useState<DiagnosticReportResult | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const programmaticScrollUntilRef = useRef(0)
+  const isMountedRef = useRef(true)
 
   useEffect(() => {
-    if (source !== 'launcher') return
-    let active = true
-    const beforeCount = useAppStore.getState().launcherLogs.length
-    void invoke('logs:launcherHistory', undefined)
-      .then((history) => {
-        if (!active || !Array.isArray(history)) return
-        const current = useAppStore.getState().launcherLogs
-        if (current.length <= beforeCount) {
-          setLauncherLogs(history)
-          return
-        }
-        const tailKeys = new Set(history.map((l) => `${l.time}|${l.stream}|${l.line}`))
-        const newLiveLines = current
-          .slice(beforeCount)
-          .filter((l) => !tailKeys.has(`${l.time}|${l.stream}|${l.line}`))
-        setLauncherLogs([...history, ...newLiveLines])
-      })
-      .catch(() => {})
+    isMountedRef.current = true
     return () => {
-      active = false
+      isMountedRef.current = false
     }
-  }, [source, setLauncherLogs])
+  }, [])
 
   const activeLines = source === 'minecraft' ? gameLines : launcherLines
 
@@ -99,11 +88,13 @@ export function Console(): ReactNode {
 
   useEffect(() => {
     if (autoScroll && filteredLines.length > 0) {
+      programmaticScrollUntilRef.current = Date.now() + 120
       virtualizer.scrollToIndex(filteredLines.length - 1, { align: 'end' })
     }
-  }, [filteredLines.length, autoScroll, virtualizer, source])
+  }, [filteredLines, autoScroll, virtualizer, source, filter])
 
   const handleScroll = (e: UIEvent<HTMLDivElement>): void => {
+    if (Date.now() < programmaticScrollUntilRef.current) return
     const el = e.currentTarget
     const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight
     const isAtBottom = distanceToBottom <= 50
@@ -115,6 +106,7 @@ export function Console(): ReactNode {
   const scrollToBottom = (): void => {
     setAutoScroll(true)
     if (filteredLines.length > 0) {
+      programmaticScrollUntilRef.current = Date.now() + 120
       virtualizer.scrollToIndex(filteredLines.length - 1, { align: 'end' })
     }
   }
@@ -124,14 +116,16 @@ export function Console(): ReactNode {
       clearConsole()
     } else {
       clearLauncherLogs()
-      void invoke('logs:clearLauncher', undefined).catch(() => {})
+      void invoke('logs:clearLauncher', undefined).catch((err) =>
+        pushToast(errorMessage(err, t('error.unknown')), 'error'),
+      )
     }
   }
 
   const copyLogs = async (): Promise<void> => {
     if (filteredLines.length === 0) return
     const text = filteredLines
-      .map((e) => `[${new Date(e.time).toLocaleTimeString()}] [${e.stream}] ${e.line}`)
+      .map((e) => `[${formatLogTime(e.time)}] [${e.stream}] ${e.line}`)
       .join('\n')
     try {
       await navigator.clipboard.writeText(text)
@@ -144,7 +138,7 @@ export function Console(): ReactNode {
   const saveLogs = (): void => {
     if (filteredLines.length === 0) return
     const text = filteredLines
-      .map((e) => `[${new Date(e.time).toLocaleTimeString()}] [${e.stream}] ${e.line}`)
+      .map((e) => `[${formatLogTime(e.time)}] [${e.stream}] ${e.line}`)
       .join('\n')
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
@@ -182,11 +176,14 @@ export function Console(): ReactNode {
         gameLines: gameLines.slice(-300),
         lastError: lastLaunchError?.message ?? undefined,
       })
+      if (!isMountedRef.current) return
       setDiagReport(report)
     } catch (error: unknown) {
       pushToast(errorMessage(error, t('error.unknown')), 'error')
     } finally {
-      setCreatingDiag(false)
+      if (isMountedRef.current) {
+        setCreatingDiag(false)
+      }
     }
   }
 
@@ -448,10 +445,10 @@ export function Console(): ReactNode {
                     key={item.key}
                     ref={virtualizer.measureElement}
                     data-index={item.index}
-                    className={`${styles.line} ${styles[entry.stream]}`}
+                    className={`${styles.line} ${styles[entry.stream] ?? ''}`}
                     style={{ transform: `translateY(${item.start}px)` }}
                   >
-                    <time dateTime={entry.time}>{new Date(entry.time).toLocaleTimeString()}</time>
+                    <time dateTime={entry.time}>{formatLogTime(entry.time)}</time>
                     <span className={styles.stream}>{t(`console.stream.${entry.stream}`)}</span>
                     <span className={styles.text}>{entry.line || ' '}</span>
                   </div>

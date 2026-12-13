@@ -36,12 +36,14 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps): React
   const [microsoftError, setMicrosoftError] = useState<string | null>(null)
   const microsoftTaskIdRef = useRef<string | null>(null)
   const microsoftAbortedRef = useRef(false)
+  const loginAttemptIdRef = useRef(0)
 
   const busy = createAccount.isPending || setActiveAccount.isPending
   const microsoftBusy = beginMicrosoft.isPending || completeMicrosoft.isPending
 
   const cancelMicrosoftSignIn = (): void => {
     microsoftAbortedRef.current = true
+    loginAttemptIdRef.current += 1
     const taskId = microsoftTaskIdRef.current
     if (!taskId) return
     microsoftTaskIdRef.current = null
@@ -58,13 +60,27 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps): React
 
   useEffect(() => {
     if (!open) {
-      reset()
+      microsoftAbortedRef.current = true
+      loginAttemptIdRef.current += 1
+      const taskId = microsoftTaskIdRef.current
+      if (taskId) {
+        microsoftTaskIdRef.current = null
+        void invoke('tasks:cancel', { taskId }).catch(() => undefined)
+      }
+      setUsername('')
+      setValidationError(null)
+      setDeviceCode(null)
+      setMicrosoftError(null)
     }
-    // Cancel in-flight Microsoft polling on external close or unmount.
     return () => {
-      cancelMicrosoftSignIn()
+      microsoftAbortedRef.current = true
+      loginAttemptIdRef.current += 1
+      const taskId = microsoftTaskIdRef.current
+      if (taskId) {
+        microsoftTaskIdRef.current = null
+        void invoke('tasks:cancel', { taskId }).catch(() => undefined)
+      }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
   const handleOpenChange = (next: boolean): void => {
@@ -118,10 +134,11 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps): React
 
   const startMicrosoft = (): void => {
     microsoftAbortedRef.current = false
+    const attemptId = ++loginAttemptIdRef.current
     setMicrosoftError(null)
     beginMicrosoft.mutate(undefined, {
       onSuccess: (code) => {
-        if (microsoftAbortedRef.current) return
+        if (microsoftAbortedRef.current || loginAttemptIdRef.current !== attemptId) return
         setDeviceCode(code)
         openVerificationPage(code.verificationUri)
         const taskId =
@@ -133,20 +150,24 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps): React
           { ...code, taskId },
           {
             onSuccess: async (account) => {
-              microsoftTaskIdRef.current = null
-              if (microsoftAbortedRef.current) return
+              if (microsoftTaskIdRef.current === taskId) {
+                microsoftTaskIdRef.current = null
+              }
+              if (microsoftAbortedRef.current || loginAttemptIdRef.current !== attemptId) return
               try {
                 await setActiveAccount.mutateAsync(account.id)
               } catch {
                 // Account is already saved and selectable from the account menu.
               }
-              if (microsoftAbortedRef.current) return
+              if (microsoftAbortedRef.current || loginAttemptIdRef.current !== attemptId) return
               pushToast(t('account.microsoftSuccess', { username: account.username }))
               handleOpenChange(false)
             },
             onError: (error) => {
-              microsoftTaskIdRef.current = null
-              if (microsoftAbortedRef.current) return
+              if (microsoftTaskIdRef.current === taskId) {
+                microsoftTaskIdRef.current = null
+              }
+              if (microsoftAbortedRef.current || loginAttemptIdRef.current !== attemptId) return
               if (error instanceof LauncherError && error.code === 'CANCELLED') {
                 setDeviceCode(null)
                 return
@@ -157,6 +178,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps): React
         )
       },
       onError: (error) => {
+        if (microsoftAbortedRef.current || loginAttemptIdRef.current !== attemptId) return
         setMicrosoftError(describeMicrosoftError(error))
       },
     })

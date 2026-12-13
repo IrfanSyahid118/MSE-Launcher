@@ -47,7 +47,6 @@ impl Default for RetryConfig {
 }
 
 struct SafeDnsResolver {
-    #[allow(dead_code)]
     allow_loopback_http: bool,
 }
 
@@ -247,7 +246,10 @@ impl HttpClient {
     }
 
     fn calculate_delay(&self, attempt: u32) -> Duration {
-        let factor = self.retry_config.backoff_factor.powi(attempt as i32);
+        let factor = self
+            .retry_config
+            .backoff_factor
+            .powi(attempt.min(31) as i32);
         let millis = (self.retry_config.initial_delay.as_millis() as f64 * factor) as u64;
         let jitter = fastrand::u64(0..=250);
         let max_ms = self
@@ -300,7 +302,16 @@ impl HttpClient {
                     let embedded = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
                     return Self::is_disallowed_ipv4(embedded);
                 }
+                // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215).
+                if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                    return true;
+                }
+                // Discard-only prefix 100::/64 (RFC 6666).
+                if seg[0] == 0x0100 && seg[1..4] == [0, 0, 0] {
+                    return true;
+                }
                 (seg[0] & 0xffc0) == 0xfe80
+                    || (seg[0] & 0xffc0) == 0xfec0
                     || (seg[0] & 0xfe00) == 0xfc00
                     || (seg[0] == 0x2001 && seg[1] == 0x0db8)
             }
@@ -332,7 +343,9 @@ impl HttpClient {
         let Ok(parsed) = reqwest::Url::parse(url) else {
             return false;
         };
-        let host = parsed.host_str().unwrap_or_default();
+        let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+            return false;
+        };
         match parsed.scheme() {
             "https" => {
                 #[cfg(not(test))]
@@ -361,6 +374,17 @@ impl HttpClient {
         false
     }
 
+    fn parse_retry_after_delay(&self, resp: &Response) -> Option<Duration> {
+        let raw = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)?
+            .to_str()
+            .ok()?;
+        let secs = raw.trim().parse::<u64>().ok()?;
+        let requested = Duration::from_secs(secs);
+        Some(requested.min(self.retry_config.max_delay))
+    }
+
     pub async fn get(&self, url: &str) -> Result<Response, LauncherErrorPayload> {
         if !self.is_allowed_url_for_client(url) {
             return Err(LauncherErrorPayload::invalid_input(
@@ -378,7 +402,11 @@ impl HttpClient {
                     }
 
                     if Self::should_retry(status) && attempt < self.retry_config.max_retries {
-                        let delay = self.calculate_delay(attempt);
+                        let backoff = self.calculate_delay(attempt);
+                        let delay = self
+                            .parse_retry_after_delay(&resp)
+                            .map(|ra| ra.max(backoff).min(self.retry_config.max_delay))
+                            .unwrap_or(backoff);
                         attempt += 1;
                         tracing::warn!(
                             "Permintaan ke {} gagal dengan status {}. Percobaan ulang {}/{} dalam {:?}",
@@ -390,6 +418,13 @@ impl HttpClient {
                         );
                         tokio::time::sleep(delay).await;
                         continue;
+                    }
+
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        return Err(LauncherErrorPayload::rate_limited(format!(
+                            "Permintaan HTTP ke {} dibatasi laju (HTTP 429)",
+                            url
+                        )));
                     }
 
                     return Err(LauncherErrorPayload::network(format!(
@@ -545,7 +580,51 @@ mod tests {
         assert!(HttpClient::is_private_or_loopback_host(
             "[64:ff9b::127.0.0.1]"
         ));
+        assert!(HttpClient::is_private_or_loopback_host("[64:ff9b:1::1]"));
+        assert!(HttpClient::is_private_or_loopback_host("[fec0::1]"));
+        assert!(HttpClient::is_private_or_loopback_host("[100::1]"));
+        assert!(!HttpClient::is_allowed_request_url("https://"));
+        assert!(!HttpClient::is_allowed_request_url("https://:443/path"));
+        assert!(HttpClient::is_private_or_loopback_host("[::]"));
         assert!(!HttpClient::is_private_or_loopback_host("api.modrinth.com"));
         assert!(!HttpClient::is_private_or_loopback_host("8.8.8.8"));
+    }
+
+    #[tokio::test]
+    async fn test_http_429_honors_retry_after_and_returns_rate_limited() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+
+        let client = HttpClient::with_config_and_loopback(
+            RetryConfig {
+                max_retries: 1,
+                initial_delay: Duration::from_millis(5),
+                max_delay: Duration::from_millis(20),
+                backoff_factor: 2.0,
+            },
+            true,
+        );
+        let err = client
+            .get(&format!("http://{}/rate-limited", addr))
+            .await
+            .expect_err("429 should fail after retry");
+        server.abort();
+        assert_eq!(err.code, launcher_types::ErrorCode::RateLimited);
     }
 }

@@ -587,16 +587,26 @@ async fn test_n17_skin_injection_respects_account_type_and_no_forced_csl_downloa
         .prepare_skin_artifacts(&inst, &off_custom, &offline_skin_dir, &cancel)
         .await
         .unwrap();
-    assert!(offline_skin_dir
-        .join("resourcepacks")
-        .join("SkinLoader-ResourcePack.zip")
-        .exists());
-    assert!(offline_skin_dir
+    assert!(
+        !offline_skin_dir
+            .join("resourcepacks")
+            .join("SkinLoader-ResourcePack.zip")
+            .exists(),
+        "Offline account launch must not auto-inject SkinLoader-ResourcePack.zip"
+    );
+    assert!(
+        !offline_skin_dir.join("options.txt").exists(),
+        "Offline account launch must not rewrite options.txt"
+    );
+    let csl_skins_dir = offline_skin_dir
         .join("CustomSkinLoader")
         .join("LocalSkin")
-        .join("skins")
-        .join("PlainOffline.png")
-        .exists());
+        .join("skins");
+    assert!(csl_skins_dir.join("PlainOffline.png").exists());
+    assert!(
+        !csl_skins_dir.join("Steve.png").exists() && !csl_skins_dir.join("Alex.png").exists(),
+        "CustomSkinLoader prep must not overwrite global Steve.png / Alex.png"
+    );
     assert_eq!(
         std::fs::read_to_string(csl_dir.join("CustomSkinLoader.json")).unwrap(),
         custom_cfg,
@@ -608,6 +618,67 @@ async fn test_n17_skin_injection_respects_account_type_and_no_forced_csl_downloa
             .join("CustomSkinLoader_Universal-15.1.jar")
             .exists(),
         "Must not force-download CustomSkinLoader JAR when not installed"
+    );
+
+    let offline_sync_dir = paths.instances_dir.join(&inst.id).join("off-sync");
+    std::fs::create_dir_all(&offline_sync_dir).unwrap();
+    let off_classic = launcher_types::Account {
+        skin_variant: Some("classic".into()),
+        ..off_custom.clone()
+    };
+    service
+        .prepare_skin_artifacts(&inst, &off_classic, &offline_sync_dir, &cancel)
+        .await
+        .unwrap();
+    let sync_cfg_path = offline_sync_dir
+        .join("CustomSkinLoader")
+        .join("CustomSkinLoader.json");
+    let parsed_classic: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed_classic["loadlist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "LocalSkin")
+            .and_then(|e| e["model"].as_str()),
+        Some("default")
+    );
+
+    let off_slim = launcher_types::Account {
+        skin_variant: Some("slim".into()),
+        ..off_custom
+    };
+    service
+        .prepare_skin_artifacts(&inst, &off_slim, &offline_sync_dir, &cancel)
+        .await
+        .unwrap();
+    let parsed_slim: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed_slim["loadlist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "LocalSkin")
+            .and_then(|e| e["model"].as_str()),
+        Some("slim")
+    );
+
+    service
+        .prepare_skin_artifacts(&inst, &off_classic, &offline_sync_dir, &cancel)
+        .await
+        .unwrap();
+    let parsed_back: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed_back["loadlist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "LocalSkin")
+            .and_then(|e| e["model"].as_str()),
+        Some("default")
     );
 }
 
@@ -782,5 +853,222 @@ async fn test_n33_launch_updates_instance_last_played_at() {
     assert!(
         updated.last_played_at.is_some(),
         "LaunchService::launch must update instance.last_played_at on launch"
+    );
+}
+
+#[tokio::test]
+async fn test_offline_forge_launch_uses_cached_profile_without_network() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = launcher_platform::DataPaths::new(temp.path());
+    let instances = launcher_storage::InstancesStore::new(paths.clone());
+    let accounts = launcher_storage::AccountsStore::new(paths.clone());
+    let settings = launcher_storage::SettingsStore::new(paths.clone());
+    let versions = launcher_version::VersionService::new(paths.clone());
+    let loaders = launcher_loader::LoaderService::new(paths.clone(), versions.clone());
+    let downloader = launcher_download::DownloadManager::with_http_client(
+        2,
+        launcher_net::HttpClient::new_loopback_test(),
+    );
+    let java = launcher_java::JavaService::new(paths.clone());
+
+    let fake_java = {
+        let bin_dir = temp.path().join("mock-jre").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let src = temp.path().join("mock_java_forge.rs");
+            let exe = bin_dir.join("java.exe");
+            std::fs::write(
+                &src,
+                r#"fn main() {
+    if std::env::args().any(|a| a == "-XshowSettings:properties") {
+        eprintln!("openjdk version \"17.0.9\" 2023-10-17");
+        eprintln!("sun.arch.data.model = 64");
+    }
+}
+"#,
+            )
+            .unwrap();
+            let rustc =
+                std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+            let status = std::process::Command::new(rustc)
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("rustc must compile mock java.exe");
+            assert!(status.success());
+            exe
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("java");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\nif [ \"$1\" = \"-XshowSettings:properties\" ]; then\n  echo 'openjdk version \"17.0.9\" 2023-10-17' >&2\n  echo 'sun.arch.data.model = 64' >&2\nfi\nexit 0\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        }
+    };
+
+    let mut inst = instances
+        .create(launcher_types::CreateInstanceRequest {
+            name: "Offline Forge".into(),
+            minecraft_version: "1.20.1".into(),
+            loader: launcher_types::LoaderSpec {
+                loader_type: launcher_types::LoaderType::Forge,
+                version: Some("47.2.20".into()),
+            },
+        })
+        .unwrap();
+    inst.java = launcher_types::InstanceJavaSettings {
+        mode: launcher_types::InstanceJavaMode::Custom,
+        path: Some(fake_java.to_string_lossy().to_string()),
+    };
+    instances.update(inst.clone()).unwrap();
+
+    let acc = accounts.create_offline("ForgeOfflinePlayer").unwrap();
+    settings
+        .set(launcher_types::SettingsPatch {
+            active_account_id: Some(Some(acc.id)),
+            theme: None,
+            language: None,
+            memory: None,
+            java: None,
+            downloads: None,
+            discord: None,
+        })
+        .unwrap();
+
+    let mc_dir = paths.versions_dir.join("1.20.1");
+    std::fs::create_dir_all(&mc_dir).unwrap();
+    std::fs::write(mc_dir.join("1.20.1.jar"), b"dummy-client").unwrap();
+    std::fs::write(
+        mc_dir.join("1.20.1.json"),
+        r#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main","javaVersion":{"majorVersion":17},"libraries":[]}"#,
+    )
+    .unwrap();
+
+    let forge_id = "forge-1.20.1-47.2.20";
+    let forge_dir = paths.versions_dir.join(forge_id);
+    std::fs::create_dir_all(&forge_dir).unwrap();
+    std::fs::write(forge_dir.join(".installer_done"), b"ok").unwrap();
+    std::fs::write(
+        forge_dir.join(format!("{forge_id}.json")),
+        format!(
+            r#"{{"id":"{forge_id}","inheritsFrom":"1.20.1","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[]}}"#
+        ),
+    )
+    .unwrap();
+
+    let secrets = launcher_platform::SecretStore::new(paths.secrets_file.clone());
+    let service = LaunchService::new(
+        paths, versions, loaders, downloader, java, settings, instances, accounts, secrets,
+    );
+
+    let pid = timeout(
+        Duration::from_secs(5),
+        service.launch(
+            &inst.id,
+            forge_id,
+            None,
+            |_| {},
+            |_| {},
+            |_, _, _| {},
+            Arc::new(AtomicBool::new(false)),
+        ),
+    )
+    .await
+    .expect("Offline Forge launch must not hang on network")
+    .expect("Cached offline Forge launch must succeed");
+    assert!(pid > 0);
+}
+
+#[tokio::test]
+async fn test_csl_unequip_cape_removes_stale_local_cape_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = launcher_platform::DataPaths::new(temp.path());
+    let instances = launcher_storage::InstancesStore::new(paths.clone());
+    let accounts = launcher_storage::AccountsStore::new(paths.clone());
+    let settings = launcher_storage::SettingsStore::new(paths.clone());
+    let versions = launcher_version::VersionService::new(paths.clone());
+    let loaders = launcher_loader::LoaderService::new(paths.clone(), versions.clone());
+    let downloader = launcher_download::DownloadManager::with_http_client(
+        2,
+        launcher_net::HttpClient::new_loopback_test(),
+    );
+    let java = launcher_java::JavaService::new(paths.clone());
+    let secrets = launcher_platform::SecretStore::new(paths.secrets_file.clone());
+
+    let inst = instances
+        .create(launcher_types::CreateInstanceRequest {
+            name: "Cape Clear Test".into(),
+            minecraft_version: "1.20.4".into(),
+            loader: launcher_types::LoaderSpec {
+                loader_type: launcher_types::LoaderType::Fabric,
+                version: Some("0.16.0".into()),
+            },
+        })
+        .unwrap();
+
+    let service = LaunchService::new(
+        paths.clone(),
+        versions,
+        loaders,
+        downloader,
+        java,
+        settings,
+        instances,
+        accounts,
+        secrets,
+    );
+
+    let game_dir = paths.instances_dir.join(&inst.id).join("minecraft");
+    let mods_dir = game_dir.join("mods");
+    std::fs::create_dir_all(&mods_dir).unwrap();
+    std::fs::write(mods_dir.join("CustomSkinLoader_Fabric.jar"), b"stub").unwrap();
+
+    let mut acc = launcher_types::Account {
+        id: "off-cape".into(),
+        username: "CapeTester".into(),
+        uuid: "5627dd98-e6be-3c21-b8a8-e92344183649".into(),
+        account_type: launcher_types::AccountType::Offline,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        expires_at: None,
+        tokens: None,
+        xuid: None,
+        skin_url: None,
+        skin_variant: Some("classic".into()),
+        cape_url: Some("data:image/png;base64,iVBORw0KGgo=".into()),
+        active_cape_id: Some("custom".into()),
+        capes: Vec::new(),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    service
+        .prepare_skin_artifacts(&inst, &acc, &game_dir, &cancel)
+        .await
+        .unwrap();
+
+    let cape_file = game_dir
+        .join("CustomSkinLoader")
+        .join("LocalSkin")
+        .join("capes")
+        .join("CapeTester.png");
+    assert!(cape_file.exists());
+
+    acc.cape_url = None;
+    acc.active_cape_id = None;
+    service
+        .prepare_skin_artifacts(&inst, &acc, &game_dir, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        !cape_file.exists(),
+        "Unequipping cape must clear stale LocalSkin cape file"
     );
 }

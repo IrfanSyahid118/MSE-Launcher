@@ -1,12 +1,12 @@
 import { useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
-import { convertFileSrc } from '@tauri-apps/api/core'
 import { FolderOpen, Images, RefreshCw } from 'lucide-react'
 import type { InstanceScreenshot } from '@mc/shared'
 import { useI18n } from '../i18n'
 import { errorMessage, invoke } from '../api/launcher'
 import { useInstances, useInstanceScreenshots } from '../api/queries'
 import { useAppStore } from '../stores/app-store'
+import { screenshotSrc } from '../utils/launcher-helpers'
 import { GlassButton } from '../components/GlassButton/GlassButton'
 import { GlassDialog } from '../components/GlassDialog/GlassDialog'
 import { GlassSelect } from '../components/GlassSelect/GlassSelect'
@@ -16,12 +16,13 @@ import styles from './Screenshots.module.css'
 
 const ALL_INSTANCES_FILTER = '__all__'
 
-function screenshotSrc(filePath: string): string {
-  try {
-    return convertFileSrc(filePath)
-  } catch {
-    return filePath
-  }
+function formatShotDate(iso: string, language: string, withTime: boolean): string {
+  const ts = Date.parse(iso)
+  if (Number.isNaN(ts)) return ''
+  const locale = language === 'id' ? 'id-ID' : 'en-US'
+  return withTime
+    ? new Date(ts).toLocaleString(locale)
+    : new Date(ts).toLocaleDateString(locale)
 }
 
 /** Galeri tangkapan layar per instance. */
@@ -34,11 +35,17 @@ export function Screenshots(): ReactNode {
   const [filterInstanceId, setFilterInstanceId] = useState<string>(ALL_INSTANCES_FILTER)
   const [preview, setPreview] = useState<InstanceScreenshot | null>(null)
 
+  const instances = useMemo(() => instancesQuery.data ?? [], [instancesQuery.data])
+  const validFilterInstanceId =
+    filterInstanceId === ALL_INSTANCES_FILTER ||
+    instances.length === 0 ||
+    instances.some((inst) => inst.id === filterInstanceId)
+      ? filterInstanceId
+      : ALL_INSTANCES_FILTER
   const effectiveInstanceId =
-    filterInstanceId === ALL_INSTANCES_FILTER ? undefined : filterInstanceId
+    validFilterInstanceId === ALL_INSTANCES_FILTER ? undefined : validFilterInstanceId
   const screenshotsQuery = useInstanceScreenshots(effectiveInstanceId)
 
-  const instances = useMemo(() => instancesQuery.data ?? [], [instancesQuery.data])
   const folderTargetInstance =
     instances.find((entry) => entry.id === effectiveInstanceId) ??
     instances.find((entry) => entry.id === selectedInstanceId) ??
@@ -77,7 +84,7 @@ export function Screenshots(): ReactNode {
           {instances.length > 0 ? (
             <div className={styles.selectWrap}>
               <GlassSelect
-                value={filterInstanceId}
+                value={validFilterInstanceId}
                 onValueChange={setFilterInstanceId}
                 options={filterOptions}
                 testId="screenshots-instance-filter"
@@ -159,10 +166,10 @@ export function Screenshots(): ReactNode {
                       {shot.fileName}
                     </span>
                     <span className={styles.cardSub}>
-                      {shot.instanceName} ·{' '}
-                      {new Date(shot.modifiedAt).toLocaleDateString(
-                        language === 'id' ? 'id-ID' : 'en-US',
-                      )}
+                      {shot.instanceName}
+                      {formatShotDate(shot.modifiedAt, language, false)
+                        ? ` · ${formatShotDate(shot.modifiedAt, language, false)}`
+                        : ''}
                     </span>
                   </div>
                 </button>
@@ -180,9 +187,11 @@ export function Screenshots(): ReactNode {
         title={preview?.fileName ?? t('screenshots.pageTitle')}
         {...(preview
           ? {
-              description: `${preview.instanceName} · ${new Date(preview.modifiedAt).toLocaleString(
-                language === 'id' ? 'id-ID' : 'en-US',
-              )}`,
+              description: `${preview.instanceName}${
+                formatShotDate(preview.modifiedAt, language, true)
+                  ? ` · ${formatShotDate(preview.modifiedAt, language, true)}`
+                  : ''
+              }`,
             }
           : {})}
         closeLabel={t('common.close')}

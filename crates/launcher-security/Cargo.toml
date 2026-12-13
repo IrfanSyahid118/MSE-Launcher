@@ -8,7 +8,6 @@ repository.workspace = true
 [dependencies]
 dunce = { workspace = true }
 launcher-types = { path = "../launcher-types" }
-thiserror = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

@@ -4,8 +4,7 @@
   height: 100%;
   width: 100%;
   overflow: hidden;
-  background: var(--bg-solid);
-  padding: 20px 24px;
+  padding: 0;
   gap: 16px;
 }
 

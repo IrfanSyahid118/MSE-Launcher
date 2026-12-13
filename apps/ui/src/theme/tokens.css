@@ -7,13 +7,14 @@
 :root {
   color-scheme: dark;
 
-  /* Shell Geometry & Layout Rhythm — 64px Slim Icon Rail */
-  --sidebar-width: 64px;
-  --sidebar-collapsed-width: 64px;
-  --titlebar-height: 50px;
+  /* Shell Geometry & Layout Rhythm — Hover-Expandable Floating Rail + Top Pill Bar */
+  --sidebar-width: 68px;
+  --sidebar-expanded-width: 224px;
+  --sidebar-collapsed-width: 68px;
+  --titlebar-height: 54px;
   --content-gap: 20px;
   --page-x: 28px;
-  --page-y: 20px;
+  --page-y: 22px;
   --content-max: 1400px;
 
   /* Proportional Desktop Radius Scale (16px cards, 10px controls) */
@@ -111,7 +112,7 @@
   --play-hover-gradient: linear-gradient(135deg, #00c465, #3ce88b);
   --play-shadow: 0 8px 24px rgba(0, 175, 92, 0.3);
   --play-highlight: rgba(255, 255, 255, 0.28);
-  --on-play: #ffffff;
+  --on-play: #0b1811;
 
   /* Modrinth Functional Status Colors */
   --success: #00af5c;
@@ -133,36 +134,42 @@
   --surface-sunken: #111316;
   --surface-inset: rgba(255, 255, 255, 0.04);
 
-  /* Glass/Overlay System */
-  --glass-blur: 0px;
+  /* Glass/Overlay System — Selective Blur on Floating Chrome & Modals */
+  --glass-blur: 16px;
   --glass-saturation: 160%;
   --glass-saturate: var(--glass-saturation);
 
-  --glass-fill: #26292f;
-  --glass-fill-subtle: rgba(255, 255, 255, 0.04);
-  --glass-fill-strong: #343842;
+  --glass-fill: rgba(28, 32, 39, 0.78);
+  --glass-fill-subtle: rgba(255, 255, 255, 0.045);
+  --glass-fill-strong: rgba(26, 30, 37, 0.88);
   --glass-fill-solid: #1e2127;
 
-  --glass-border: rgba(255, 255, 255, 0.08);
+  --glass-border: rgba(255, 255, 255, 0.09);
   --glass-border-subtle: rgba(255, 255, 255, 0.05);
   --glass-border-specular: rgba(255, 255, 255, 0.16);
   --glass-highlight: rgba(255, 255, 255, 0.1);
   --glass-sheen: none;
-  --glass-shadow: none;
+  --glass-shadow: 0 18px 42px rgba(0, 0, 0, 0.48);
 
-  /* Modrinth Window Chrome Surfaces */
-  --sidebar-bg: #1a1d22;
-  --sidebar-border: rgba(255, 255, 255, 0.08);
+  /* MSE Window Chrome & Green Ambient Depth */
+  --sidebar-bg: rgba(22, 25, 31, 0.84);
+  --sidebar-drawer-bg: rgba(19, 22, 28, 0.9);
+  --sidebar-border: rgba(255, 255, 255, 0.09);
   --rail-bg: var(--sidebar-bg);
   --rail-border: var(--sidebar-border);
-  --titlebar-bg: #16181c;
+  --titlebar-bg: rgba(18, 20, 24, 0.82);
   --titlebar-border: rgba(255, 255, 255, 0.06);
+  --nav-pill-bg: rgba(28, 32, 38, 0.78);
+  --nav-pill-border: rgba(255, 255, 255, 0.09);
+  --ambient-glow:
+    radial-gradient(65% 48% at 18% 0%, rgba(0, 175, 92, 0.13) 0%, transparent 70%),
+    radial-gradient(50% 42% at 88% 92%, rgba(27, 217, 106, 0.09) 0%, transparent 72%);
 
   /* Modrinth High-Legibility Typography Hierarchy */
   --text-primary: #ffffff;
   --text-secondary: #c5cbd3;
   --text-tertiary: #96a2b0;
-  --text-quaternary: #646c75;
+  --text-quaternary: #818b98;
   --text-inverse: #111827;
 
   /* Structural Dividers & Outlines */
@@ -219,7 +226,7 @@
 
   --accent: #111111;
   --accent-strong: #00964e;
-  --accent-light: #1bd96a;
+  --accent-light: var(--color-brand-highlight);
   /* Teks aksen di latar terang butuh hijau lebih gelap untuk kontras AA. */
   --color-brand-highlight: #067a45;
   --green-fill: #00854b;
@@ -230,10 +237,10 @@
   --accent-ring: rgba(0, 175, 92, 0.25);
   --on-accent: #ffffff;
 
-  --play-gradient: #111111;
-  --play-from: #00af5c;
-  --play-to: #1bd96a;
-  --play-hover-gradient: #000000;
+  --play-gradient: #00854b;
+  --play-from: #00854b;
+  --play-to: #00af5c;
+  --play-hover-gradient: #00713f;
   --play-shadow: 0 8px 24px rgba(0, 175, 92, 0.25), 0 2px 6px rgba(0, 0, 0, 0.1);
   --play-highlight: rgba(255, 255, 255, 0.4);
   --on-play: #ffffff;
@@ -267,12 +274,18 @@
   --glass-sheen: none;
   --glass-shadow: 0 16px 36px rgba(17, 24, 39, 0.08), 0 2px 6px rgba(17, 24, 39, 0.04);
 
-  --sidebar-bg: #f3f4f6;
-  --sidebar-border: rgba(0, 0, 0, 0.08);
+  --sidebar-bg: rgba(243, 244, 246, 0.88);
+  --sidebar-drawer-bg: rgba(249, 250, 251, 0.94);
+  --sidebar-border: rgba(0, 0, 0, 0.09);
   --rail-bg: var(--sidebar-bg);
   --rail-border: var(--sidebar-border);
-  --titlebar-bg: #e5e7eb;
+  --titlebar-bg: rgba(229, 231, 235, 0.88);
   --titlebar-border: rgba(0, 0, 0, 0.07);
+  --nav-pill-bg: rgba(255, 255, 255, 0.78);
+  --nav-pill-border: rgba(17, 24, 39, 0.09);
+  --ambient-glow:
+    radial-gradient(60% 45% at 16% 0%, rgba(0, 175, 92, 0.09) 0%, transparent 70%),
+    radial-gradient(45% 40% at 88% 92%, rgba(0, 175, 92, 0.06) 0%, transparent 72%);
 
   --text-primary: #111827;
   --text-secondary: #424a55;

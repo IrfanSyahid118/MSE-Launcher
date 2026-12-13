@@ -27,6 +27,22 @@ pub fn extract_natives(
     let natives_dir = instance_dir.join(format!("natives-{}", launch_nonce));
     launcher_security::ensure_dir_within(instance_dir, &natives_dir, true)?;
 
+    struct CleanupGuard<'a> {
+        root: &'a Path,
+        dir: Option<PathBuf>,
+    }
+    impl Drop for CleanupGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(dir) = self.dir.take() {
+                let _ = launcher_security::safe_remove_dir_all_within(self.root, &dir);
+            }
+        }
+    }
+    let mut guard = CleanupGuard {
+        root: instance_dir,
+        dir: Some(natives_dir.clone()),
+    };
+
     for lib in &detail.libraries {
         if !is_library_allowed(lib.rules.as_deref(), current_os, rule_arch) {
             continue;
@@ -41,9 +57,16 @@ pub fn extract_natives(
 
                 if let Some(native_key) = native_key {
                     if let Some(artifact) = classifiers.get(&native_key) {
-                        let rel_path = artifact.path.clone().unwrap_or_else(|| {
-                            VersionService::maven_to_path(&format!("{}:{}", lib.name, native_key))
-                        });
+                        let rel_path = artifact
+                            .path
+                            .clone()
+                            .filter(|p| !p.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                VersionService::maven_to_path(&format!(
+                                    "{}:{}",
+                                    lib.name, native_key
+                                ))
+                            });
 
                         let jar_path =
                             launcher_security::safe_subpath(&paths.libraries_dir, &rel_path)?;
@@ -60,5 +83,6 @@ pub fn extract_natives(
         }
     }
 
+    guard.dir = None;
     Ok(natives_dir)
 }

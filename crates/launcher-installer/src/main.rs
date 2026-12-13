@@ -10,7 +10,90 @@ use std::sync::Mutex;
 use tauri::Emitter;
 
 static PENDING_UNINSTALL_CLEANUP: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+static LAST_INSTALLED_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static UNINSTALL_CLEANUP_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+fn validate_installer_target_dir(target: &std::path::Path) -> Result<(), String> {
+    if !target.is_absolute() {
+        return Err("Target directory must be an absolute path.".to_string());
+    }
+    if target.parent().is_none() {
+        return Err("Target directory cannot be a drive root.".to_string());
+    }
+    for comp in target.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err("Target directory cannot contain '..'.".to_string());
+            }
+            std::path::Component::Prefix(prefix)
+                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) =>
+            {
+                return Err("Target directory must use a local disk drive.".to_string());
+            }
+            _ => {}
+        }
+    }
+    let normalized = target
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let mut windows_dirs = vec!["c:\\windows".to_string()];
+    let mut exact_forbidden = vec![
+        "c:\\program files".to_string(),
+        "c:\\program files (x86)".to_string(),
+        "c:\\programdata".to_string(),
+        "c:\\users".to_string(),
+    ];
+    for var in ["SystemRoot", "WINDIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let norm = val
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !norm.is_empty() && !windows_dirs.contains(&norm) {
+                windows_dirs.push(norm);
+            }
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Ok(val) = std::env::var(var) {
+            let norm = val
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !norm.is_empty() && !exact_forbidden.contains(&norm) {
+                exact_forbidden.push(norm);
+            }
+        }
+    }
+    if windows_dirs
+        .iter()
+        .any(|w| normalized == *w || normalized.starts_with(&format!("{w}\\")))
+        || exact_forbidden.contains(&normalized)
+    {
+        return Err("Target directory cannot point to a protected system folder.".to_string());
+    }
+    let mut cur = PathBuf::new();
+    for comp in target.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(
+                    "Target directory path cannot traverse a symlink or junction.".to_string(),
+                );
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if !meta.is_dir() {
+            return Err("Target path exists and is not a directory.".to_string());
+        }
+    }
+    Ok(())
+}
 
 fn maybe_schedule_uninstall_cleanup() {
     if !UNINSTALL_CLEANUP_SCHEDULED.swap(true, Ordering::SeqCst) {
@@ -82,43 +165,47 @@ fn emit_progress(app: &tauri::AppHandle, percent: u8, stage: &str) {
 }
 
 #[tauri::command]
-fn installer_get_state() -> InstallerState {
-    let uninstall_mode = is_uninstall_invocation();
-    let current_exe = std::env::current_exe().ok();
+async fn installer_get_state() -> Result<InstallerState, String> {
+    tokio::task::spawn_blocking(|| {
+        let uninstall_mode = is_uninstall_invocation();
+        let current_exe = std::env::current_exe().ok();
 
-    let (has_payload, app_version) = current_exe
-        .as_deref()
-        .and_then(|exe| payload::read_payload_manifest(exe).ok())
-        .map(|(_, manifest)| (true, manifest.version))
-        .unwrap_or_else(|| (false, env!("CARGO_PKG_VERSION").to_string()));
-
-    let uninstall_dir = if uninstall_mode {
-        current_exe
+        let (has_payload, app_version) = current_exe
             .as_deref()
-            .and_then(|p| p.parent().map(PathBuf::from))
-            .map(|p| p.to_string_lossy().to_string())
-    } else {
-        None
-    };
+            .and_then(|exe| payload::read_payload_manifest(exe).ok())
+            .map(|(_, manifest)| (true, manifest.version))
+            .unwrap_or_else(|| (false, env!("CARGO_PKG_VERSION").to_string()));
 
-    InstallerState {
-        mode: if uninstall_mode {
-            "uninstall".to_string()
+        let uninstall_dir = if uninstall_mode {
+            current_exe
+                .as_deref()
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .map(|p| p.to_string_lossy().to_string())
         } else {
-            "install".to_string()
-        },
-        app_version,
-        has_payload,
-        default_install_dir: windows_ops::default_install_dir()
-            .to_string_lossy()
-            .to_string(),
-        default_portable_dir: windows_ops::default_portable_dir()
-            .to_string_lossy()
-            .to_string(),
-        uninstall_dir,
-        user_data_dir: windows_ops::user_data_dir().map(|p| p.to_string_lossy().to_string()),
-        default_lang: windows_ops::detect_system_language(),
-    }
+            None
+        };
+
+        InstallerState {
+            mode: if uninstall_mode {
+                "uninstall".to_string()
+            } else {
+                "install".to_string()
+            },
+            app_version,
+            has_payload,
+            default_install_dir: windows_ops::default_install_dir()
+                .to_string_lossy()
+                .to_string(),
+            default_portable_dir: windows_ops::default_portable_dir()
+                .to_string_lossy()
+                .to_string(),
+            uninstall_dir,
+            user_data_dir: windows_ops::user_data_dir().map(|p| p.to_string_lossy().to_string()),
+            default_lang: windows_ops::detect_system_language(),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -152,6 +239,7 @@ async fn installer_run_install(
             .map_err(|e| format!("Invalid manifest executable name: {e}"))?;
 
         let target_dir = PathBuf::from(&target_trimmed);
+        validate_installer_target_dir(&target_dir)?;
         let is_portable = options.install_mode == "portable";
 
         emit_progress(&app, 12, "closing");
@@ -162,6 +250,9 @@ async fn installer_run_install(
             .map_err(|e| format!("Failed to create target directory: {e}"))?;
 
         let exe_dest = target_dir.join(&manifest.app_exe_name);
+        if std::fs::symlink_metadata(&exe_dest).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("Refusing to overwrite symlinked executable destination.".to_string());
+        }
         let _extracted_bytes = payload::extract_payload_app(
             &current_exe,
             payload_offset,
@@ -181,20 +272,32 @@ async fn installer_run_install(
         );
         if is_portable {
             let stale_uninstaller = target_dir.join("uninstall.exe");
-            if stale_uninstaller.exists() {
+            if std::fs::symlink_metadata(&stale_uninstaller)
+                .is_ok_and(|m| !m.file_type().is_symlink() && !m.is_dir())
+            {
                 let _ = std::fs::remove_file(&stale_uninstaller);
             }
 
             let marker = target_dir.join("portable.txt");
+            if std::fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err("Refusing to write portable marker through a symlink.".to_string());
+            }
             std::fs::write(&marker, b"portable\n")
                 .map_err(|e| format!("Failed to write portable marker: {e}"))?;
         } else {
             let stale_portable = target_dir.join("portable.txt");
-            if stale_portable.exists() {
+            if std::fs::symlink_metadata(&stale_portable)
+                .is_ok_and(|m| !m.file_type().is_symlink() && !m.is_dir())
+            {
                 let _ = std::fs::remove_file(&stale_portable);
             }
 
             let uninstaller_dest = target_dir.join("uninstall.exe");
+            if std::fs::symlink_metadata(&uninstaller_dest)
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err("Refusing to overwrite symlinked uninstaller destination.".to_string());
+            }
             payload::copy_stub_without_payload(&current_exe, payload_offset, &uninstaller_dest)
                 .map_err(|e| format!("Failed to write uninstaller: {e}"))?;
 
@@ -219,6 +322,9 @@ async fn installer_run_install(
         }
 
         emit_progress(&app, 100, "done");
+        if let Ok(mut guard) = LAST_INSTALLED_EXE.lock() {
+            *guard = Some(exe_dest.clone());
+        }
         Ok(DoneEvent {
             installed_exe_path: Some(exe_dest.to_string_lossy().to_string()),
         })
@@ -267,8 +373,25 @@ async fn installer_run_uninstall(
 
         if remove_user_data {
             if let Some(data_dir) = windows_ops::user_data_dir() {
-                if data_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&data_dir);
+                if let Ok(meta) = std::fs::symlink_metadata(&data_dir) {
+                    if meta.file_type().is_symlink() {
+                        return Err("Refusing to delete symlinked user data directory.".to_string());
+                    }
+                    if meta.is_dir() {
+                        std::fs::remove_dir_all(&data_dir)
+                            .map_err(|e| format!("Failed to remove user data: {e}"))?;
+                    }
+                }
+            }
+            // WebView2 profiles live outside the data root and were never removed.
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                for identifier in ["com.mclauncher.desktop", "com.mclauncher.installer"] {
+                    let dir = PathBuf::from(&local).join(identifier);
+                    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        }
+                    }
                 }
             }
         }
@@ -286,10 +409,13 @@ async fn installer_run_uninstall(
 #[tauri::command]
 fn installer_launch_and_exit(
     app: tauri::AppHandle,
-    exe_path: Option<String>,
+    launch_after: Option<bool>,
 ) -> Result<(), String> {
-    if let Some(path) = exe_path.filter(|p| !p.trim().is_empty()) {
-        windows_ops::launch_executable(&PathBuf::from(path))?;
+    if launch_after.unwrap_or(false) {
+        let exe_to_launch = LAST_INSTALLED_EXE.lock().ok().and_then(|g| g.clone());
+        if let Some(path) = exe_to_launch {
+            windows_ops::launch_executable(&path)?;
+        }
     }
     maybe_schedule_uninstall_cleanup();
     app.exit(0);
@@ -325,4 +451,30 @@ fn main() {
             maybe_schedule_uninstall_cleanup();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_installer_target_dir;
+    use std::path::Path;
+
+    #[test]
+    fn test_validate_installer_target_dir_rejects_protected_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_dir = tmp.path().join("MSE Launcher");
+        assert!(validate_installer_target_dir(&valid_dir).is_ok());
+
+        let file_target = tmp.path().join("not-a-dir.txt");
+        std::fs::write(&file_target, b"x").unwrap();
+        assert!(validate_installer_target_dir(&file_target).is_err());
+
+        assert!(validate_installer_target_dir(Path::new("relative/dir")).is_err());
+        #[cfg(windows)]
+        {
+            assert!(validate_installer_target_dir(Path::new("C:\\")).is_err());
+            assert!(validate_installer_target_dir(Path::new("C:\\Windows\\Temp")).is_err());
+            assert!(validate_installer_target_dir(Path::new("C:\\ProgramData")).is_err());
+            assert!(validate_installer_target_dir(Path::new("C:\\Users\\a\\..\\b")).is_err());
+        }
+    }
 }

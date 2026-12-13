@@ -1,6 +1,6 @@
 {
   "name": "mse-launcher",
-  "version": "1.2.2-beta",
+  "version": "1.3.0-beta",
   "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
@@ -12,6 +12,7 @@
     "dev": "tauri dev",
     "build": "tauri build",
     "build:ui": "pnpm --filter @mc/ui build",
+    "test:ui": "pnpm --filter @mc/ui exec node --test tests/frontend.test.mjs",
     "typecheck": "tsc -p packages/shared && tsc -p apps/ui",
     "cargo:check": "cargo check --workspace",
     "cargo:test": "cargo test --workspace"

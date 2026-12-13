@@ -22,6 +22,12 @@ pub fn validate_external_url(url: &str) -> Result<Url, LauncherErrorPayload> {
         ));
     }
 
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(LauncherErrorPayload::invalid_input(
+            "URL eksternal tidak boleh mengandung kredensial.",
+        ));
+    }
+
     let host = parsed
         .host_str()
         .ok_or_else(|| LauncherErrorPayload::invalid_input("URL tidak memiliki host."))?
@@ -42,12 +48,19 @@ pub fn validate_external_url(url: &str) -> Result<Url, LauncherErrorPayload> {
 }
 
 #[tauri::command]
-pub fn shell_open_external(app: tauri::AppHandle, url: String) -> Result<(), LauncherErrorPayload> {
+pub async fn shell_open_external(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<(), LauncherErrorPayload> {
     validate_external_url(&url)?;
 
-    app.opener().open_url(&url, None::<&str>).map_err(|e| {
-        LauncherErrorPayload::internal(format!("Gagal membuka URL di sistem operasi: {}", e))
-    })?;
+    tokio::task::spawn_blocking(move || {
+        app.opener().open_url(&url, None::<&str>).map_err(|e| {
+            LauncherErrorPayload::internal(format!("Gagal membuka URL di sistem operasi: {}", e))
+        })
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Gagal membuka URL: {}", e)))??;
 
     Ok(())
 }
@@ -70,5 +83,6 @@ mod tests {
 
         assert!(validate_external_url("not-a-url").is_err());
         assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("https://evil.com@modrinth.com/mod").is_err());
     }
 }

@@ -315,3 +315,109 @@ pub(crate) async fn get_modrinth_version_with_base(
 
     Ok(detail)
 }
+
+#[derive(Debug, Deserialize)]
+struct ModrinthVersionHashRef {
+    project_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModrinthProjectIconInfo {
+    id: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    icon_url: Option<String>,
+}
+
+pub(crate) async fn resolve_modrinth_versions_by_sha1_with_base(
+    http: &HttpClient,
+    api_base: &str,
+    hashes: &[String],
+) -> Result<std::collections::HashMap<String, String>, LauncherErrorPayload> {
+    let mut out = std::collections::HashMap::new();
+    let unique: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        hashes
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|h| seen.insert(h.clone()))
+            .collect()
+    };
+    if unique.is_empty() {
+        return Ok(out);
+    }
+
+    let url = format!("{}/version_files", api_base.trim_end_matches('/'));
+    for chunk in unique.chunks(100) {
+        let body = serde_json::json!({
+            "hashes": chunk,
+            "algorithm": "sha1",
+        });
+        let req = http.request(reqwest::Method::POST, &url)?.json(&body);
+        let res = req.send().await.map_err(|e| {
+            LauncherErrorPayload::network(format!("Gagal mencocokkan hash Modrinth: {}", e))
+        })?;
+        if !res.status().is_success() {
+            continue;
+        }
+        if let Ok(map) = res
+            .json::<std::collections::HashMap<String, ModrinthVersionHashRef>>()
+            .await
+        {
+            for (hash, entry) in map {
+                out.insert(hash.to_ascii_lowercase(), entry.project_id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn get_modrinth_project_icons_batch_with_base(
+    http: &HttpClient,
+    api_base: &str,
+    project_ids: &[String],
+) -> Result<std::collections::HashMap<String, String>, LauncherErrorPayload> {
+    let mut out = std::collections::HashMap::new();
+    let unique: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        project_ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| {
+                !id.is_empty()
+                    && launcher_security::validate_safe_single_component(id).is_ok()
+                    && seen.insert(id.clone())
+            })
+            .collect()
+    };
+    if unique.is_empty() {
+        return Ok(out);
+    }
+
+    let base = api_base.trim_end_matches('/');
+    for chunk in unique.chunks(100) {
+        let ids_json = serde_json::to_string(chunk).map_err(|e| {
+            LauncherErrorPayload::internal(format!("Gagal membuat query Modrinth: {}", e))
+        })?;
+        let mut url = Url::parse(&format!("{}/projects", base))
+            .map_err(|e| LauncherErrorPayload::internal(format!("Invalid URL: {}", e)))?;
+        url.query_pairs_mut().append_pair("ids", &ids_json);
+
+        let Ok(res) = http.get(url.as_str()).await else {
+            continue;
+        };
+        if let Ok(projects) = res.json::<Vec<ModrinthProjectIconInfo>>().await {
+            for proj in projects {
+                if let Some(icon) = crate::modpack::sanitize_icon_url(proj.icon_url.as_deref()) {
+                    out.insert(proj.id, icon.clone());
+                    if !proj.slug.is_empty() {
+                        out.insert(proj.slug, icon);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}

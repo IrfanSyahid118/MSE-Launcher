@@ -15,8 +15,8 @@ pub fn logs_launcher_history(
 }
 
 #[tauri::command]
-pub fn logs_append_client(
-    state: tauri::State<AppState>,
+pub async fn logs_append_client(
+    state: tauri::State<'_, AppState>,
     stream: String,
     line: String,
 ) -> Result<(), LauncherErrorPayload> {
@@ -25,9 +25,12 @@ pub fn logs_append_client(
         return Ok(());
     }
     let clipped: String = trimmed.chars().take(MAX_CLIENT_LOG_CHARS).collect();
-    state
-        .logs
-        .record_entry(&stream, format!("[UI] {}", clipped));
+    let logs = state.logs.clone();
+    tokio::task::spawn_blocking(move || {
+        logs.record_entry(&stream, format!("[UI] {}", clipped));
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Gagal mencatat log UI: {e}")))?;
     Ok(())
 }
 
@@ -87,20 +90,25 @@ pub async fn logs_create_diagnostic(
 }
 
 #[tauri::command]
-pub fn logs_open_launcher_folder(
+pub async fn logs_open_launcher_folder(
     app: tauri::AppHandle,
-    state: tauri::State<AppState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<(), LauncherErrorPayload> {
     let dir = state.logs.logs_dir();
-    launcher_security::ensure_dir_within(&state.paths.root, &dir, true)?;
+    let root = state.paths.root.clone();
+    tokio::task::spawn_blocking(move || {
+        launcher_security::ensure_dir_within(&root, &dir, true)?;
 
-    let dir_str = dir.to_str().ok_or_else(|| {
-        LauncherErrorPayload::invalid_input("Path folder log bukan UTF-8 yang valid.")
-    })?;
+        let dir_str = dir.to_str().ok_or_else(|| {
+            LauncherErrorPayload::invalid_input("Path folder log bukan UTF-8 yang valid.")
+        })?;
 
-    app.opener()
-        .open_path(dir_str, None::<&str>)
-        .map_err(|e| LauncherErrorPayload::internal(format!("Gagal membuka folder log: {}", e)))?;
+        app.opener().open_path(dir_str, None::<&str>).map_err(|e| {
+            LauncherErrorPayload::internal(format!("Gagal membuka folder log: {}", e))
+        })?;
 
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Gagal membuka folder log: {e}")))?
 }

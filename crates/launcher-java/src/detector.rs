@@ -166,9 +166,10 @@ pub fn parse_java_output(
         .map(|m| m.as_str().to_lowercase());
 
     let bits = if arch_model == Some("32")
-        || os_arch.as_deref() == Some("x86")
-        || os_arch.as_deref() == Some("i386")
-    {
+        || matches!(
+            os_arch.as_deref(),
+            Some("x86" | "i386" | "i586" | "i686" | "x86_32" | "arm")
+        ) {
         32
     } else {
         64
@@ -250,14 +251,17 @@ pub fn find_candidate_executables(paths: &DataPaths) -> Vec<PathBuf> {
     }
 
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let p = PathBuf::from(java_home);
-        let exe = p.join("bin").join(bin_name);
-        if exe.exists() {
-            candidates.push(exe);
-        } else {
-            let root_exe = p.join(bin_name);
-            if root_exe.exists() {
-                candidates.push(root_exe);
+        let trimmed = java_home.trim().trim_matches('"').trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let exe = p.join("bin").join(bin_name);
+            if exe.exists() {
+                candidates.push(exe);
+            } else {
+                let root_exe = p.join(bin_name);
+                if root_exe.exists() {
+                    candidates.push(root_exe);
+                }
             }
         }
     }

@@ -36,8 +36,6 @@ export interface ContentInstallDialogProps {
   onSwitchProvider?: ((provider: ContentProviderId, queryText: string) => void) | undefined
 }
 
-const EMPTY_VERSIONS = 0
-
 /**
  * Pratinjau pemasangan: pilih versi yang cocok dengan instance, lihat
  * dependensi wajibnya, lalu unduh. Datapack membutuhkan world tujuan.
@@ -151,8 +149,10 @@ export function ContentInstallDialog({
   const worlds = worldsQuery.data ?? []
 
   useEffect(() => {
-    setSelectedVersionId(initialVersionId)
-  }, [initialVersionId, project.id])
+    if (open) {
+      setSelectedVersionId(initialVersionId)
+    }
+  }, [open, initialVersionId, project.id])
 
   useEffect(() => {
     if (open) {
@@ -307,8 +307,9 @@ export function ContentInstallDialog({
               isPending ||
               blocked ||
               !selectedVersionId ||
+              (!isModpack && !currentInstance) ||
               (!isModpack && (planQuery.isLoading || planQuery.isError)) ||
-              (!isModpack && isDistributionBlocked)
+              isDistributionBlocked
             }
             onClick={handleInstall}
             data-testid="content-install-confirm"

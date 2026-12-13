@@ -1,13 +1,12 @@
-import { Suspense, lazy, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useNavigate } from 'react-router'
-import { useQueryClient } from '@tanstack/react-query'
 import { Box, Compass, LayoutGrid, List, Play, Plus, Search, Settings2 } from 'lucide-react'
 import type { Instance } from '@mc/shared'
 import { useI18n } from '../i18n'
 import { useActiveAccount, useInstances } from '../api/queries'
 import { errorMessage } from '../api/launcher'
-import { registerLaunchTask } from '../api/task-registration'
+import { useLaunchInstance } from '../hooks/useLaunchInstance'
 import { useAppStore } from '../stores/app-store'
 import { GlassButton } from '../components/GlassButton/GlassButton'
 import { InstanceCard } from '../components/InstanceCard/InstanceCard'
@@ -21,24 +20,16 @@ const CreateInstanceDialog = lazy(() =>
 )
 
 export function Instances(): ReactNode {
-  const { t } = useI18n()
+  const { t, language } = useI18n()
   const navigate = useNavigate()
-  const queryClient = useQueryClient()
   const instancesQuery = useInstances()
   const activeAccountQuery = useActiveAccount()
+  const { launchInstance, launchingId, launchTaskId, launchInstanceId, isGameRunning, isAnyLaunchBusy } =
+    useLaunchInstance({ account: activeAccountQuery.account })
   const [search, setSearch] = useState('')
   const [selectedLoader, setSelectedLoader] = useState<string>('all')
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
   const [createOpen, setCreateOpen] = useState(false)
-  const pushToast = useAppStore((state) => state.pushToast)
-  const setLaunchInstanceId = useAppStore((state) => state.setLaunchInstanceId)
-  const setLastLaunchInstanceId = useAppStore((state) => state.setLastLaunchInstanceId)
-  const setLaunchProgress = useAppStore((state) => state.setLaunchProgress)
-  const launchTaskId = useAppStore((state) => state.launchTaskId)
-  const launchInstanceId = useAppStore((state) => state.launchInstanceId)
-  const isGameRunning = useAppStore((state) => state.isGameRunning)
-  const [startingInstanceId, setStartingInstanceId] = useState<string | null>(null)
-  const launchInFlightRef = useRef(false)
 
   const instances = useMemo(() => instancesQuery.data ?? [], [instancesQuery.data])
 
@@ -57,43 +48,12 @@ export function Instances(): ReactNode {
   }, [instances, search, selectedLoader])
 
   const handleLaunch = async (instance: Instance): Promise<void> => {
-    if (launchInFlightRef.current || launchTaskId !== null || isGameRunning) {
-      return
-    }
-    if (!activeAccountQuery.account) {
-      pushToast(t('play.reason.account'), 'error')
-      return
-    }
     if (!instance.minecraftVersion) {
-      pushToast(t('home.play.unavailable'), 'error')
+      await launchInstance(instance)
       navigate(`/instances/${instance.id}`)
       return
     }
-    launchInFlightRef.current = true
-    setStartingInstanceId(instance.id)
-    setLaunchInstanceId(instance.id)
-    setLastLaunchInstanceId(instance.id)
-    setLaunchProgress({ stage: t('home.launching'), completed: 0, total: 1000 })
-    try {
-      const res = await window.launcher.invoke('launch:start', {
-        instanceId: instance.id,
-        versionId: instance.minecraftVersion,
-      })
-      if (!res.ok) {
-        setLaunchInstanceId(null)
-        setLaunchProgress(null)
-        pushToast(res.error.message, 'error')
-        return
-      }
-      registerLaunchTask(res.data.taskId, queryClient)
-    } catch (err) {
-      setLaunchInstanceId(null)
-      setLaunchProgress(null)
-      pushToast(errorMessage(err, t('error.unknown')), 'error')
-    } finally {
-      launchInFlightRef.current = false
-      setStartingInstanceId(null)
-    }
+    await launchInstance(instance)
   }
 
   const loaderFilters = ['all', 'vanilla', 'fabric', 'quilt', 'forge', 'neoforge']
@@ -215,7 +175,7 @@ export function Instances(): ReactNode {
               const instanceRunning = Boolean(isGameRunning && launchInstanceId === instance.id)
               const instanceLaunching = Boolean(
                 !instanceRunning &&
-                  (startingInstanceId === instance.id ||
+                  (launchingId === instance.id ||
                     Boolean(launchTaskId && launchInstanceId === instance.id)),
               )
               return (
@@ -224,6 +184,7 @@ export function Instances(): ReactNode {
                   instance={instance}
                   isLaunching={instanceLaunching}
                   isRunning={instanceRunning}
+                  disablePlay={isAnyLaunchBusy}
                   onLaunch={handleLaunch}
                 />
               )
@@ -259,7 +220,9 @@ export function Instances(): ReactNode {
                       <span>
                         {instance.lastPlayedAt && !Number.isNaN(Date.parse(instance.lastPlayedAt))
                           ? t('instances.lastPlayed', {
-                              date: new Date(instance.lastPlayedAt).toLocaleDateString(),
+                              date: new Intl.DateTimeFormat(language, { dateStyle: 'medium' }).format(
+                                new Date(instance.lastPlayedAt),
+                              ),
                             })
                           : t('instances.neverPlayed')}
                       </span>
@@ -286,9 +249,7 @@ export function Instances(): ReactNode {
                     icon={<Play size={13} aria-hidden />}
                     disabled={
                       !instance.minecraftVersion ||
-                      startingInstanceId !== null ||
-                      launchTaskId !== null ||
-                      isGameRunning
+                      isAnyLaunchBusy
                     }
                     onClick={(e) => {
                       e.stopPropagation()
@@ -297,8 +258,8 @@ export function Instances(): ReactNode {
                   >
                     {isGameRunning && launchInstanceId === instance.id
                       ? t('home.running')
-                      : (startingInstanceId === instance.id ||
-                            (launchTaskId && launchInstanceId === instance.id))
+                      : launchingId === instance.id ||
+                          (launchTaskId && launchInstanceId === instance.id)
                         ? t('home.launching')
                         : t('instances.play')}
                   </GlassButton>

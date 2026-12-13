@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { CheckCircle, PackagePlus, X } from 'lucide-react'
@@ -37,7 +37,9 @@ function DockProgressCard({
   const running = percent < 100
   const stageLabel = progress?.stage ?? t('installDock.preparing')
   const statusLabel = hasProgress ? `${title}: ${stageLabel} ${percent}%` : `${title}: ${stageLabel}`
-  const reducedMotion = document.documentElement.dataset['motion'] === 'reduced'
+  const prefersReduced = useReducedMotion()
+  const reducedMotion =
+    prefersReduced || document.documentElement.dataset['motion'] === 'reduced'
   const lastLog = logs[logs.length - 1]
 
   useEffect(() => {

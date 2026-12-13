@@ -153,53 +153,110 @@ where
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ThemeMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reduce_transparency: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reduce_motion: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemorySettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_max_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_min_mb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JavaSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_managed: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub custom_path: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub jvm_preset: Option<JvmPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_jvm_args: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parallelism: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscordSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub show_idle: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub show_playing: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub custom_client_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<ThemeSettingsPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemorySettingsPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<JavaSettingsPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub downloads: Option<DownloadSettingsPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub discord: Option<DiscordSettingsPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<Language>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub active_account_id: Option<Option<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_patch_roundtrip_preserves_double_option() {
+        let patch = SettingsPatch {
+            language: Some(Language::En),
+            java: Some(JavaSettingsPatch {
+                custom_path: Some(None),
+                ..Default::default()
+            }),
+            active_account_id: None,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&patch).unwrap();
+        assert!(!json.contains("activeAccountId"));
+        assert!(json.contains("\"customPath\":null"));
+
+        let decoded: SettingsPatch = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.language, Some(Language::En));
+        assert_eq!(decoded.java.unwrap().custom_path, Some(None));
+        assert_eq!(decoded.active_account_id, None);
+    }
 }

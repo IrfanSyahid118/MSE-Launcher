@@ -2,8 +2,8 @@ import type { ChangeEvent } from 'react'
 import type { Account } from '@mc/shared'
 import { useI18n } from '../../i18n'
 import { errorMessage } from '../../api/launcher'
-import { useUpdateAccountSkin } from '../../api/queries'
-import { useAppStore } from '../../stores/app-store'
+import { useSyncMinecraftProfile, useUpdateAccountSkin } from '../../api/queries'
+import { getSkinScopeId, GUEST_SKIN_SCOPE, useAppStore } from '../../stores/app-store'
 import type { SkinModel, SkinType } from '../../stores/app-store'
 import { getAlexSkinDataUrl, getSteveSkinDataUrl } from './skin-textures'
 
@@ -18,19 +18,21 @@ export interface ActiveSkinInfo {
 }
 
 export function resolveSkinUrl(pathOrUrl: string | undefined | null): string | undefined {
-  if (!pathOrUrl) return undefined
+  const trimmed = pathOrUrl?.trim()
+  if (!trimmed) return undefined
+  const lower = trimmed.toLowerCase()
   if (
-    pathOrUrl.startsWith('data:') ||
-    pathOrUrl.startsWith('blob:') ||
-    pathOrUrl.startsWith('asset:')
+    lower.startsWith('data:') ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('asset:')
   ) {
-    return pathOrUrl
+    return trimmed
   }
-  if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://')) {
-    if (pathOrUrl.startsWith('http://textures.minecraft.net/')) {
-      return pathOrUrl.replace('http://', 'https://')
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    if (lower.startsWith('http://textures.minecraft.net/')) {
+      return `https://${trimmed.slice('http://'.length)}`
     }
-    return pathOrUrl
+    return trimmed
   }
   const tauriInternals = (
     window as unknown as {
@@ -41,9 +43,9 @@ export function resolveSkinUrl(pathOrUrl: string | undefined | null): string | u
   ).__TAURI_INTERNALS__
 
   if (typeof tauriInternals?.convertFileSrc === 'function') {
-    return tauriInternals.convertFileSrc(pathOrUrl, 'asset')
+    return tauriInternals.convertFileSrc(trimmed, 'asset')
   }
-  return pathOrUrl
+  return trimmed
 }
 
 /**
@@ -53,6 +55,7 @@ export function resolveSkinUrl(pathOrUrl: string | undefined | null): string | u
  * (Microsoft -> Crafatar/Mojang, Offline + upload -> custom, Offline -> Steve/Alex).
  */
 export function useActiveSkin(account: Account | null | undefined): ActiveSkinInfo {
+  const skinScopeId = getSkinScopeId(account?.id)
   const selectedSkin = useAppStore((state) => state.selectedSkin)
   const selectedSkinType = useAppStore((state) => state.selectedSkinType)
   const accountSkinType = useAppStore((state) =>
@@ -61,6 +64,11 @@ export function useActiveSkin(account: Account | null | undefined): ActiveSkinIn
   const accountCustomSkin = useAppStore((state) =>
     account ? state.customSkinsByAccount[account.id] : undefined,
   )
+  const mojangVariant = useAppStore((state) =>
+    account ? state.mojangVariantsByAccount[account.id] : undefined,
+  )
+  const customVariant = useAppStore((state) => state.customVariantsByAccount[skinScopeId])
+  const presetVariants = useAppStore((state) => state.presetVariantsByAccount[skinScopeId])
   const skinSlim = useAppStore((state) => state.skinSlim)
   const customSkinUrl = useAppStore((state) => state.customSkinUrl)
 
@@ -70,11 +78,13 @@ export function useActiveSkin(account: Account | null | undefined): ActiveSkinIn
   if (!account) {
     const resolvedGuestCustom = resolveSkinUrl(customSkinUrl)
     if (selectedSkinType === 'custom' && resolvedGuestCustom) {
+      const guestCustomSlim =
+        (customVariant ?? (skinSlim ? 'slim' : 'classic')) === 'slim'
       return {
         skinUrl: resolvedGuestCustom,
-        isSlim: skinSlim,
+        isSlim: guestCustomSlim,
         skinType: 'custom',
-        model: skinSlim ? 'alex' : 'steve',
+        model: guestCustomSlim ? 'alex' : 'steve',
         isMicrosoft: false,
         hasCustom: true,
         capeUrl: undefined,
@@ -82,11 +92,14 @@ export function useActiveSkin(account: Account | null | undefined): ActiveSkinIn
     }
     const guestAlex =
       selectedSkinType === 'alex' || (selectedSkin === 'alex' && selectedSkinType !== 'steve')
+    const guestPresetType: 'steve' | 'alex' = guestAlex ? 'alex' : 'steve'
+    const guestPresetSlim =
+      (presetVariants?.[guestPresetType] ?? (guestAlex ? 'slim' : 'classic')) === 'slim'
     return {
       skinUrl: guestAlex ? alexUrl : steveUrl,
-      isSlim: guestAlex,
-      skinType: guestAlex ? 'alex' : 'steve',
-      model: guestAlex ? 'alex' : 'steve',
+      isSlim: guestPresetSlim,
+      skinType: guestPresetType,
+      model: guestPresetSlim ? 'alex' : 'steve',
       isMicrosoft: false,
       hasCustom: Boolean(resolvedGuestCustom),
       capeUrl: undefined,
@@ -134,20 +147,41 @@ export function useActiveSkin(account: Account | null | undefined): ActiveSkinIn
     effectiveType = 'steve'
   }
 
-  const isSlim = account.skinVariant
-    ? account.skinVariant === 'slim'
-    : effectiveType === 'alex'
-      ? true
-      : effectiveType === 'steve'
-        ? false
-        : skinSlim
+  const savedPresetVariant =
+    effectiveType === 'steve' || effectiveType === 'alex'
+      ? presetVariants?.[effectiveType]
+      : undefined
+  const isCurrentlyAppliedPreset =
+    !isMicrosoftAccount &&
+    ((effectiveType === 'steve' && isPresetSteve) || (effectiveType === 'alex' && isPresetAlex))
+
+  const isSlim =
+    effectiveType === 'microsoft'
+      ? mojangVariant
+        ? mojangVariant === 'slim'
+        : account.skinVariant === 'slim'
+      : effectiveType === 'custom'
+        ? customVariant
+          ? customVariant === 'slim'
+          : account.skinVariant
+            ? account.skinVariant === 'slim'
+            : skinSlim
+        : savedPresetVariant
+          ? savedPresetVariant === 'slim'
+          : isCurrentlyAppliedPreset && account.skinVariant
+            ? account.skinVariant === 'slim'
+            : effectiveType === 'alex'
+              ? true
+              : effectiveType === 'steve'
+                ? false
+                : skinSlim
 
   if (effectiveType === 'steve') {
     return {
       skinUrl: steveUrl,
-      isSlim: false,
+      isSlim,
       skinType: 'steve',
-      model: 'steve',
+      model: isSlim ? 'alex' : 'steve',
       isMicrosoft: isMicrosoftAccount,
       hasCustom,
       capeUrl,
@@ -157,9 +191,9 @@ export function useActiveSkin(account: Account | null | undefined): ActiveSkinIn
   if (effectiveType === 'alex') {
     return {
       skinUrl: alexUrl,
-      isSlim: true,
+      isSlim,
       skinType: 'alex',
-      model: 'alex',
+      model: isSlim ? 'alex' : 'steve',
       isMicrosoft: isMicrosoftAccount,
       hasCustom,
       capeUrl,
@@ -204,32 +238,106 @@ export function useActiveSkin(account: Account | null | undefined): ActiveSkinIn
 
 /** Memilih tipe skin untuk akun tertentu (atau tamu bila belum masuk). */
 export function useSelectSkinType(account: Account | null | undefined): (type: SkinType) => void {
+  const { t } = useI18n()
   const updateAccountSkin = useUpdateAccountSkin()
+  const syncMinecraft = useSyncMinecraftProfile()
+  const pushToast = useAppStore((state) => state.pushToast)
   const setSelectedSkin = useAppStore((state) => state.setSelectedSkin)
   const setSelectedSkinType = useAppStore((state) => state.setSelectedSkinType)
   const setAccountSkinType = useAppStore((state) => state.setAccountSkinType)
   const setSkinSlim = useAppStore((state) => state.setSkinSlim)
 
   return (type: SkinType) => {
-    if (type === 'steve') {
+    const store = useAppStore.getState()
+    const prevSelectedSkin = store.selectedSkin
+    const prevSelectedType = store.selectedSkinType
+    const prevSkinSlim = store.skinSlim
+    const prevAccountType = account ? store.accountSkinTypes[account.id] : undefined
+
+    const scopeId = getSkinScopeId(account?.id)
+    const presetVariant: 'classic' | 'slim' | undefined =
+      type === 'steve' || type === 'alex'
+        ? (store.presetVariantsByAccount[scopeId]?.[type] ??
+          (type === 'alex' ? 'slim' : 'classic'))
+        : undefined
+
+    if (type === 'steve' && presetVariant) {
       setSelectedSkin('steve')
-      setSkinSlim(false)
-    } else if (type === 'alex') {
+      setSkinSlim(presetVariant === 'slim')
+    } else if (type === 'alex' && presetVariant) {
       setSelectedSkin('alex')
-      setSkinSlim(true)
-    }
-    if (account) {
-      setAccountSkinType(account.id, type)
-      if (type === 'steve' || type === 'alex') {
-        updateAccountSkin.mutate({
-          accountId: account.id,
-          skinData: type === 'alex' ? getAlexSkinDataUrl() : getSteveSkinDataUrl(),
-          skinVariant: type === 'alex' ? 'slim' : 'classic',
-          capeData: account.capeUrl,
-        })
-      }
+      setSkinSlim(presetVariant === 'slim')
     }
     setSelectedSkinType(type)
+
+    if (account) {
+      setAccountSkinType(account.id, type)
+      if ((type === 'steve' || type === 'alex') && presetVariant) {
+        updateAccountSkin.mutate(
+          {
+            accountId: account.id,
+            skinData: type === 'alex' ? getAlexSkinDataUrl() : getSteveSkinDataUrl(),
+            skinVariant: presetVariant,
+            capeData: account.capeUrl,
+          },
+          {
+            onError: (error) => {
+              setSelectedSkin(prevSelectedSkin)
+              setSelectedSkinType(prevSelectedType)
+              setSkinSlim(prevSkinSlim)
+              setAccountSkinType(account.id, prevAccountType ?? null)
+              pushToast(errorMessage(error, t('error.unknown')), 'error')
+            },
+          },
+        )
+      } else if (type === 'microsoft' && account.type === 'microsoft') {
+        syncMinecraft.mutate(
+          { accountId: account.id },
+          {
+            onError: (error) => {
+              setSelectedSkinType(prevSelectedType)
+              setAccountSkinType(account.id, prevAccountType ?? null)
+              pushToast(errorMessage(error, t('error.unknown')), 'error')
+            },
+          },
+        )
+      } else if (type === 'custom') {
+        const steveUrl = getSteveSkinDataUrl()
+        const alexUrl = getAlexSkinDataUrl()
+        const persistedCustom =
+          account.skinUrl &&
+          account.skinUrl !== steveUrl &&
+          account.skinUrl !== alexUrl &&
+          (account.skinUrl.startsWith('data:image/') ||
+            account.skinUrl.startsWith('https://') ||
+            account.skinUrl.startsWith('http://'))
+            ? account.skinUrl
+            : undefined
+        const customData = store.customSkinsByAccount[account.id] ?? persistedCustom
+        if (customData) {
+          const customVariant =
+            store.customVariantsByAccount[account.id] ??
+            (account.skinVariant === 'slim' ? 'slim' : 'classic')
+          setSkinSlim(customVariant === 'slim')
+          updateAccountSkin.mutate(
+            {
+              accountId: account.id,
+              skinData: customData,
+              skinVariant: customVariant,
+              capeData: account.capeUrl,
+            },
+            {
+              onError: (error) => {
+                setSelectedSkinType(prevSelectedType)
+                setSkinSlim(prevSkinSlim)
+                setAccountSkinType(account.id, prevAccountType ?? null)
+                pushToast(errorMessage(error, t('error.unknown')), 'error')
+              },
+            },
+          )
+        }
+      }
+    }
   }
 }
 
@@ -244,6 +352,7 @@ export function useUploadAccountSkin(
   const setSelectedSkinType = useAppStore((state) => state.setSelectedSkinType)
   const setAccountSkinType = useAppStore((state) => state.setAccountSkinType)
   const setAccountCustomSkin = useAppStore((state) => state.setAccountCustomSkin)
+  const setCustomVariant = useAppStore((state) => state.setCustomVariant)
   const setCustomSkinUrl = useAppStore((state) => state.setCustomSkinUrl)
 
   return (e: ChangeEvent<HTMLInputElement>): void => {
@@ -258,6 +367,8 @@ export function useUploadAccountSkin(
       pushToast(t('skin.readFileError'), 'error')
       return
     }
+    const targetAccount = account
+    const targetSlim = isSlim
     const reader = new FileReader()
     reader.onerror = () => {
       pushToast(t('error.unknown'), 'error')
@@ -265,29 +376,33 @@ export function useUploadAccountSkin(
     reader.onload = (event) => {
       const dataUrl = event.target?.result
       if (typeof dataUrl !== 'string') return
-      if (account) {
+      if (targetAccount) {
         const store = useAppStore.getState()
-        const prevCustomSkin = store.customSkinsByAccount[account.id]
-        const prevAccountType = store.accountSkinTypes[account.id]
+        const prevCustomSkin = store.customSkinsByAccount[targetAccount.id]
+        const prevCustomVariant = store.customVariantsByAccount[targetAccount.id]
+        const prevAccountType = store.accountSkinTypes[targetAccount.id]
         const prevSelectedType = store.selectedSkinType
+        const nextVariant: 'classic' | 'slim' = targetSlim ? 'slim' : 'classic'
 
-        setAccountCustomSkin(account.id, dataUrl)
-        setAccountSkinType(account.id, 'custom')
+        setAccountCustomSkin(targetAccount.id, dataUrl)
+        setCustomVariant(targetAccount.id, nextVariant)
+        setAccountSkinType(targetAccount.id, 'custom')
         setSelectedSkinType('custom')
         updateAccountSkin.mutate(
           {
-            accountId: account.id,
+            accountId: targetAccount.id,
             skinData: dataUrl,
-            skinVariant: isSlim ? 'slim' : 'classic',
-            capeData: account.capeUrl,
+            skinVariant: nextVariant,
+            capeData: targetAccount.capeUrl,
           },
           {
             onSuccess: () => {
               pushToast(t('account.skin.loaded'))
             },
             onError: (error) => {
-              setAccountCustomSkin(account.id, prevCustomSkin ?? null)
-              setAccountSkinType(account.id, prevAccountType ?? null)
+              setAccountCustomSkin(targetAccount.id, prevCustomSkin ?? null)
+              setCustomVariant(targetAccount.id, prevCustomVariant ?? null)
+              setAccountSkinType(targetAccount.id, prevAccountType ?? null)
               setSelectedSkinType(prevSelectedType)
               pushToast(errorMessage(error, t('error.unknown')), 'error')
             },
@@ -295,6 +410,7 @@ export function useUploadAccountSkin(
         )
       } else {
         setCustomSkinUrl(dataUrl)
+        setCustomVariant(GUEST_SKIN_SCOPE, targetSlim ? 'slim' : 'classic')
         setSelectedSkinType('custom')
         pushToast(t('account.skin.loaded'))
       }

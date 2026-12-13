@@ -1,173 +1,128 @@
 import type { ReactNode } from 'react'
-import { Link, useNavigate } from 'react-router'
-import { ChevronLeft, ChevronRight, Download } from 'lucide-react'
-import type { Account, Instance } from '@mc/shared'
+import { Link, NavLink } from 'react-router'
+import { ChevronDown, PanelLeft, Search } from 'lucide-react'
+import type { Account } from '@mc/shared'
 import { useI18n } from '../../i18n'
 import { useInstances } from '../../api/queries'
 import { useAppStore } from '../../stores/app-store'
 import type { BreadcrumbSegment } from '../../stores/app-store'
+import { formatLoaderBadge, resolveActiveInstance } from '../../utils/launcher-helpers'
+import mseLogo from '../../assets/mse-logo.png'
 import { AccountMenu } from '../AccountMenu/AccountMenu'
 import { PlayerHeadAvatar } from '../MinecraftSkin/PlayerHeadAvatar'
 import styles from './TitleBar.module.css'
 
 export interface TitleBarProps {
-  /** Jejak halaman, segmen terakhir adalah halaman yang sedang dibuka. */
   trail: BreadcrumbSegment[]
   account: Account | null
   loading: boolean
 }
 
-function loaderLabel(instance: Instance | undefined): string | null {
-  if (!instance) return null
-  const loader =
-    instance.loader.type === 'vanilla' ? 'Vanilla' : instance.loader.type.toUpperCase()
-  return `${loader} ${instance.minecraftVersion}`
-}
-
-/** Bilah judul: merek, riwayat navigasi, status unduhan, dan akun aktif. */
-export function TitleBar({ trail, account, loading }: TitleBarProps): ReactNode {
+/** Bilah navigasi atas bergaya dashboard modern: toggle rail, tab navigasi, pencarian Ctrl+K, akun, dan logo MSE di kanan atas. */
+export function TitleBar({ trail: _trail, account, loading }: TitleBarProps): ReactNode {
   const { t } = useI18n()
-  const navigate = useNavigate()
   const isGameRunning = useAppStore((state) => state.isGameRunning)
   const launchTaskId = useAppStore((state) => state.launchTaskId)
   const launchProgress = useAppStore((state) => state.launchProgress)
   const launchInstanceId = useAppStore((state) => state.launchInstanceId)
   const selectedInstanceId = useAppStore((state) => state.selectedInstanceId)
+  const sidebarExpanded = useAppStore((state) => state.sidebarExpanded)
+  const setSidebarExpanded = useAppStore((state) => state.setSidebarExpanded)
+  const setCommandPaletteOpen = useAppStore((state) => state.setCommandPaletteOpen)
   const instancesQuery = useInstances()
 
   const instances = instancesQuery.data ?? []
-  const activeInstance =
-    instances.find((instance) => instance.id === (launchInstanceId ?? selectedInstanceId)) ??
-    instances[0]
-  const activeLabel = loaderLabel(activeInstance)
+  const activeInstance = resolveActiveInstance(instances, launchInstanceId ?? selectedInstanceId)
+  const activeLabel = activeInstance
+    ? `${formatLoaderBadge(activeInstance)} ${activeInstance.minecraftVersion}`
+    : null
   const percent =
     launchProgress?.total && launchProgress.total > 0
-      ? Math.round((launchProgress.completed / launchProgress.total) * 100)
+      ? Math.max(0, Math.min(100, Math.round((launchProgress.completed / launchProgress.total) * 100)))
       : null
+
+  const navTabs = [
+    { to: '/', label: t('nav.home'), end: true, testId: 'nav-home' },
+    { to: '/browse', label: t('nav.mods'), end: false, testId: 'nav-browse' },
+    { to: '/servers', label: t('nav.servers'), end: false, testId: 'nav-servers' },
+    { to: '/skins', label: t('nav.wardrobe'), end: false, testId: 'nav-skins' },
+    { to: '/instances', label: t('nav.instances'), end: false, testId: 'nav-instances' },
+  ]
 
   return (
     <header className={styles.titlebar}>
       <div className={styles.left}>
-        <Link to="/" className={styles.brand} aria-label={t('app.name')}>
-          <span className={styles.brandIcon} aria-hidden>
-            <svg viewBox="0 0 32 32" width="19" height="19" focusable="false">
-              <circle cx="16" cy="16" r="14" fill="#00af5c" />
-              <path d="M16 6.5 25 11.7v8.6L16 25.5 7 20.3v-8.6z" fill="#ffffff" opacity="0.92" />
-              <path d="M16 6.5 25 11.7 16 16.9 7 11.7z" fill="#c9f6dd" />
-            </svg>
-          </span>
-          <span className={styles.brandName}>{t('app.name')}</span>
+        <Link
+          to="/"
+          className={styles.mseLogo}
+          aria-label={t('app.name')}
+          title={t('app.name')}
+          data-testid="topbar-mse-logo"
+        >
+          <img src={mseLogo} alt={t('app.name')} width={26} height={26} />
         </Link>
 
-        <div className={styles.historyControls}>
-          <button
-            type="button"
-            className={styles.historyBtn}
-            onClick={() => navigate(-1)}
-            aria-label={t('titlebar.back')}
-            title={t('titlebar.back')}
-            data-testid="titlebar-back"
-          >
-            <ChevronLeft size={16} aria-hidden />
-          </button>
-          <button
-            type="button"
-            className={styles.historyBtn}
-            onClick={() => navigate(1)}
-            aria-label={t('titlebar.forward')}
-            title={t('titlebar.forward')}
-          >
-            <ChevronRight size={16} aria-hidden />
-          </button>
-        </div>
+        <button
+          type="button"
+          className={`${styles.railToggle} ${sidebarExpanded ? styles.railToggleActive : ''}`}
+          onClick={() => setSidebarExpanded(!sidebarExpanded)}
+          aria-expanded={sidebarExpanded}
+          aria-label={t('nav.toggleSidebar')}
+          title={t('nav.toggleSidebar')}
+          data-testid="sidebar-toggle"
+        >
+          <PanelLeft size={16} aria-hidden />
+        </button>
 
-        <nav className={styles.trail} aria-label={t('titlebar.breadcrumb')}>
-          <svg className={styles.trailCaret} viewBox="0 0 12 12" aria-hidden focusable="false">
-            <path d="M3 1.6 9.2 6 3 10.4z" fill="currentColor" />
-          </svg>
-          {trail.map((segment, index) => {
-            const isLast = index === trail.length - 1
-            return (
-              <span key={`${segment.label}-${index}`} className={styles.trailItem}>
-                {index > 0 ? (
-                  <span className={styles.trailSeparator} aria-hidden>
-                    ›
-                  </span>
-                ) : null}
-                {isLast ? (
-                  <span
-                    className={styles.trailCurrent}
-                    aria-current="page"
-                    data-testid="screen-title"
-                  >
-                    {segment.label}
-                  </span>
-                ) : segment.onClick ? (
-                  <button
-                    type="button"
-                    className={styles.trailLink}
-                    onClick={segment.onClick}
-                  >
-                    {segment.label}
-                  </button>
-                ) : segment.to ? (
-                  <Link to={segment.to} className={styles.trailLink}>
-                    {segment.label}
-                  </Link>
-                ) : (
-                  <span className={styles.trailCurrent}>{segment.label}</span>
-                )}
-              </span>
-            )
-          })}
+        <nav className={styles.navPill} aria-label={t('app.name')}>
+          {navTabs.map((tab) => (
+            <NavLink
+              key={tab.to}
+              to={tab.to}
+              end={tab.end}
+              data-testid={tab.testId}
+              className={({ isActive }) =>
+                `${styles.navTab} ${isActive ? styles.navTabActive : ''}`
+              }
+            >
+              <span>{tab.label}</span>
+            </NavLink>
+          ))}
         </nav>
       </div>
 
       <div className={styles.right}>
-        {activeLabel ? (
+        {launchTaskId || isGameRunning ? (
           <div
-            className={`${styles.loaderPill} ${launchTaskId ? styles.loaderPillActive : ''}`}
+            className={styles.statusPill}
+            role="status"
+            aria-live="polite"
             title={
               launchTaskId
-                ? launchProgress?.stage ?? t('titlebar.noInstancesRunning')
+                ? launchProgress?.stage ?? activeLabel ?? undefined
                 : activeInstance?.name
             }
           >
-            <svg className={styles.loaderMark} viewBox="0 0 16 16" aria-hidden focusable="false">
-              <path
-                d="M8 1.6 13.6 4.8v6.4L8 14.4 2.4 11.2V4.8z"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.3"
-                strokeLinejoin="round"
-              />
-              <path d="M8 1.6 13.6 4.8 8 8 2.4 4.8z" fill="currentColor" opacity="0.35" />
-            </svg>
-            <span className={styles.loaderText}>{activeLabel}</span>
-            {launchTaskId && percent !== null ? (
-              <>
-                <span className={styles.loaderSpeed}>{percent}%</span>
-                <span className={styles.downloadBadge}>
-                  <Download size={11} aria-hidden />
-                </span>
-              </>
-            ) : null}
+            <span className={styles.statusDot} aria-hidden />
+            <span className={styles.statusText}>
+              {isGameRunning
+                ? activeInstance?.name ?? t('titlebar.instanceRunning')
+                : `${percent ?? 0}%`}
+            </span>
           </div>
         ) : null}
 
-        <div
-          className={`${styles.statusPill} ${isGameRunning ? styles.statusPillActive : ''}`}
-          role="status"
-          aria-live="polite"
+        <button
+          type="button"
+          className={styles.searchTrigger}
+          onClick={() => setCommandPaletteOpen(true)}
+          aria-label={t('command.searchAria')}
+          data-testid="topbar-search"
         >
-          <span
-            className={`${styles.statusDot} ${isGameRunning ? styles.statusDotActive : ''}`}
-            aria-hidden
-          />
-          <span className={styles.statusText}>
-            {isGameRunning ? t('titlebar.instanceRunning') : t('titlebar.noInstancesRunning')}
-          </span>
-        </div>
+          <Search size={14} className={styles.searchIcon} aria-hidden />
+          <span className={styles.searchPlaceholder}>{t('common.searchShort')}</span>
+          <kbd className={styles.searchKbd}>Ctrl K</kbd>
+        </button>
 
         {loading ? (
           <span className={styles.loading}>{t('common.loading')}</span>
@@ -175,7 +130,12 @@ export function TitleBar({ trail, account, loading }: TitleBarProps): ReactNode 
           <AccountMenu
             trigger={
               <button type="button" className={styles.account} aria-label={t('titlebar.account')}>
-                <PlayerHeadAvatar account={account} isActiveAccount size={22} className={styles.avatar} />
+                <PlayerHeadAvatar
+                  account={account}
+                  isActiveAccount
+                  size={24}
+                  className={styles.avatar}
+                />
                 <span className={styles.accountText}>
                   <span className={styles.username}>{account.username}</span>
                   <span className={styles.accountType}>
@@ -184,6 +144,7 @@ export function TitleBar({ trail, account, loading }: TitleBarProps): ReactNode 
                       : t('account.type.microsoft')}
                   </span>
                 </span>
+                <ChevronDown size={13} className={styles.chevron} aria-hidden />
               </button>
             }
           />
@@ -198,6 +159,7 @@ export function TitleBar({ trail, account, loading }: TitleBarProps): ReactNode 
                   <span className={styles.username}>{t('account.none')}</span>
                   <span className={styles.accountType}>{t('account.create')}</span>
                 </span>
+                <ChevronDown size={13} className={styles.chevron} aria-hidden />
               </button>
             }
           />

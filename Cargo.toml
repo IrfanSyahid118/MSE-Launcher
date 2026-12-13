@@ -6,11 +6,12 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.2-beta"
+version = "1.3.0-beta"
 edition = "2021"
 authors = ["MSE Launcher Contributors"]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/IrfanSyahid118/MSE-Launcher"
+description = "Lightweight desktop Minecraft launcher and instance manager"
 
 [workspace.dependencies]
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time"] }

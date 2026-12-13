@@ -18,12 +18,10 @@ sha1 = { workspace = true }
 hex = { workspace = true }
 regex = { workspace = true }
 uuid = { workspace = true }
-tokio = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
-chrono = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true }
 launcher-net = { path = "../launcher-net", features = ["test-http"] }
 tempfile = { workspace = true }
 

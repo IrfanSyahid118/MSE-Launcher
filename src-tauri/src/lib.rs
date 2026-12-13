@@ -22,6 +22,7 @@ pub fn run() {
         .with_ansi(false)
         .with_writer(log_writer)
         .try_init();
+    commands::cleaner::apply_pending_webview_cleanup(&app_state.paths.root);
 
     let res = tauri::Builder::default()
         .setup(|app| {
@@ -66,6 +67,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
+            commands::system_app_version,
             commands::system_memory_info,
             commands::settings_get,
             commands::settings_set,
@@ -75,14 +77,17 @@ pub fn run() {
             commands::instances_remove,
             commands::instances_open_folder,
             commands::instances_list_screenshots,
+            commands::downloads_cache_stats,
             commands::downloads_cleanup,
+            commands::storage_overview,
+            commands::storage_open_data,
+            commands::cleaner_scan,
+            commands::cleaner_run,
             commands::accounts_list,
             commands::accounts_set_active,
             commands::accounts_update_skin,
             commands::accounts_sync_minecraft,
             commands::accounts_set_active_cape,
-            commands::accounts_install_skin_resource_pack,
-            commands::accounts_export_skin_resource_pack,
             commands::auth_create_offline,
             commands::auth_begin_microsoft,
             commands::auth_complete_microsoft,
@@ -91,7 +96,6 @@ pub fn run() {
             commands::versions_list,
             commands::java_detect,
             commands::java_validate,
-            commands::java_ensure,
             commands::launch_start,
             commands::launch_kill,
             commands::tasks_cancel,
@@ -104,6 +108,7 @@ pub fn run() {
             commands::servers_ping,
             commands::content_search,
             commands::content_project,
+            commands::content_resolve_icons,
             commands::content_versions,
             commands::content_plan,
             commands::content_install,
@@ -113,8 +118,6 @@ pub fn run() {
             commands::content_check_updates,
             commands::content_install_modpack,
             commands::integrations_status,
-            commands::integrations_set_curse_forge_key,
-            commands::integrations_set_azure_client_id,
             commands::logs_launcher_history,
             commands::logs_append_client,
             commands::logs_clear_launcher,

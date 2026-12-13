@@ -99,14 +99,16 @@ fn build_idle_activity<'a>(app_start_epoch: i64) -> Activity<'a> {
 fn resolve_playing_image_url(icon_url: Option<&str>) -> Option<&str> {
     let trimmed = icon_url?.trim();
     // Discord Rich Presence asset fields only accept HTTPS URLs up to 256 chars (not data: URIs).
-    if trimmed.starts_with("https://")
-        && trimmed.len() <= 256
-        && !trimmed.chars().any(char::is_whitespace)
-    {
-        Some(trimmed)
-    } else {
-        None
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        if !rest.is_empty()
+            && !rest.starts_with('/')
+            && trimmed.len() <= 256
+            && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Some(trimmed);
+        }
     }
+    None
 }
 
 fn build_playing_activity<'a>(
@@ -202,10 +204,17 @@ impl DiscordRpcService {
                         &mut settings,
                         &mut client,
                     );
-                    if !settings.enabled
-                        || (!settings.show_idle && matches!(target_state, ActivityState::Idle))
+                    if !settings.enabled && matches!(target_state, ActivityState::Idle)
+                        || (settings.enabled
+                            && !settings.show_idle
+                            && matches!(target_state, ActivityState::Idle))
                     {
                         target_state = ActivityState::Clear;
+                    } else if settings.enabled
+                        && settings.show_idle
+                        && matches!(target_state, ActivityState::Clear)
+                    {
+                        target_state = ActivityState::Idle;
                     }
                     state_changed = true;
                     activity_dirty = true;
@@ -232,10 +241,17 @@ impl DiscordRpcService {
                             &mut settings,
                             &mut client,
                         );
-                        if !settings.enabled
-                            || (!settings.show_idle && matches!(target_state, ActivityState::Idle))
+                        if !settings.enabled && matches!(target_state, ActivityState::Idle)
+                            || (settings.enabled
+                                && !settings.show_idle
+                                && matches!(target_state, ActivityState::Idle))
                         {
                             target_state = ActivityState::Clear;
+                        } else if settings.enabled
+                            && settings.show_idle
+                            && matches!(target_state, ActivityState::Clear)
+                        {
+                            target_state = ActivityState::Idle;
                         }
                         state_changed = true;
                         activity_dirty = true;
@@ -492,5 +508,7 @@ mod tests {
             LAUNCHER_RPC_ICON_URL
         );
         assert!(with_data_uri["assets"]["small_image"].is_null());
+        assert_eq!(resolve_playing_image_url(Some("https://")), None);
+        assert_eq!(resolve_playing_image_url(Some("https:///path")), None);
     }
 }

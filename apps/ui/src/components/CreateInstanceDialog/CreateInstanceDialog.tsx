@@ -101,6 +101,9 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
   const installProgress = activeJob?.progress ?? null
 
   const wasOpen = useRef(false)
+  const vanillaTabRef = useRef<HTMLButtonElement>(null)
+  const modrinthTabRef = useRef<HTMLButtonElement>(null)
+  const curseforgeTabRef = useRef<HTMLButtonElement>(null)
 
   const releases = useMemo(() => {
     const list = (versionsQuery.data ?? []).filter((v) => v.type === 'release')
@@ -360,6 +363,7 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
         <div className={styles.stepperRow}>
           <div className={styles.sourceTabs} role="tablist" aria-label={t('instances.create')}>
             <button
+              ref={vanillaTabRef}
               type="button"
               className={`${styles.sourceTab} ${source === 'vanilla' ? styles.sourceTabActive : ''}`}
               role="tab"
@@ -374,6 +378,13 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                   setSource('modrinth')
                   setSelectedModpack(null)
                   setSelectedVersionId(null)
+                  modrinthTabRef.current?.focus()
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault()
+                  setSource('curseforge')
+                  setSelectedModpack(null)
+                  setSelectedVersionId(null)
+                  curseforgeTabRef.current?.focus()
                 }
               }}
             >
@@ -381,6 +392,7 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
               <span>{t('createInstance.standardInstance')}</span>
             </button>
             <button
+              ref={modrinthTabRef}
               type="button"
               className={`${styles.sourceTab} ${source === 'modrinth' ? styles.sourceTabActive : ''}`}
               role="tab"
@@ -396,10 +408,12 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                   setSource('curseforge')
                   setSelectedModpack(null)
                   setSelectedVersionId(null)
+                  curseforgeTabRef.current?.focus()
                 } else if (e.key === 'ArrowLeft') {
                   e.preventDefault()
                   setSource('vanilla')
                   setSelectedModpack(null)
+                  vanillaTabRef.current?.focus()
                 }
               }}
             >
@@ -407,6 +421,7 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
               <span>{t('createInstance.modrinthModpack')}</span>
             </button>
             <button
+              ref={curseforgeTabRef}
               type="button"
               className={`${styles.sourceTab} ${source === 'curseforge' ? styles.sourceTabActive : ''}`}
               role="tab"
@@ -422,6 +437,12 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                   setSource('modrinth')
                   setSelectedModpack(null)
                   setSelectedVersionId(null)
+                  modrinthTabRef.current?.focus()
+                } else if (e.key === 'ArrowRight') {
+                  e.preventDefault()
+                  setSource('vanilla')
+                  setSelectedModpack(null)
+                  vanillaTabRef.current?.focus()
                 }
               }}
             >
@@ -513,32 +534,24 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                   {(versionSearch.trim() ? filteredReleases : filteredReleases.slice(0, 25)).map((v) => {
                     const isSelected = v.id === version
                     return (
-                      <div
+                      <button
                         key={v.id}
+                        type="button"
                         className={`${styles.versionItem} ${isSelected ? styles.versionItemActive : ''}`}
                         onClick={() => handleSelectMinecraftVersion(v.id)}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            handleSelectMinecraftVersion(v.id)
-                          }
-                        }}
+                        aria-pressed={isSelected}
                       >
                         <div className={styles.versionItemLeft}>
                           {isSelected ? <Check size={14} color="var(--accent)" /> : <Box size={14} />}
                           <span className={styles.versionName}>Minecraft {v.id}</span>
                           <span className={styles.versionTag}>
-                            {v.type === 'release'
-                              ? t('createInstance.channelRelease')
-                              : t('createInstance.channelSnapshot')}
+                            {t('createInstance.channelRelease')}
                           </span>
                         </div>
                         {v.installed ? (
                           <span className={styles.versionInstalledBadge}>{t('browse.installedBadge')}</span>
                         ) : null}
-                      </div>
+                      </button>
                     )
                   })}
                 </div>
@@ -682,18 +695,12 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                         }
                       }
                       return (
-                        <div
+                        <button
                           key={pack.id}
+                          type="button"
                           className={`${styles.versionItem} ${isSelected ? styles.versionItemActive : ''}`}
                           onClick={selectPack}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault()
-                              selectPack()
-                            }
-                          }}
+                          aria-pressed={isSelected}
                         >
                           <div className={styles.versionItemLeft}>
                             {pack.iconUrl ? (
@@ -712,7 +719,7 @@ export function CreateInstanceDialog({ open, onOpenChange }: CreateInstanceDialo
                               </div>
                             </div>
                           </div>
-                        </div>
+                        </button>
                       )
                     })
                   )}

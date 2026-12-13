@@ -31,6 +31,7 @@ pub fn assemble_classpath(detail: &MojangVersionDetail, paths: &DataPaths) -> Ve
                 let rel_path = artifact
                     .path
                     .clone()
+                    .filter(|p| !p.trim().is_empty())
                     .unwrap_or_else(|| VersionService::maven_to_path(&lib.name));
 
                 if let Ok(jar_path) =

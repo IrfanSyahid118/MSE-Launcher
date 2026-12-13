@@ -7,13 +7,20 @@ pub fn settings_get(state: tauri::State<AppState>) -> Result<Settings, LauncherE
 }
 
 #[tauri::command]
-pub fn settings_set(
-    state: tauri::State<AppState>,
+pub async fn settings_set(
+    state: tauri::State<'_, AppState>,
     patch: SettingsPatch,
 ) -> Result<Settings, LauncherErrorPayload> {
-    let new_settings = state.settings.set(patch)?;
-    apply_runtime_settings(&new_settings, &state.downloader, &state.discord);
-    Ok(new_settings)
+    let settings = state.settings.clone();
+    let downloader = state.downloader.clone();
+    let discord = state.discord.clone();
+    tokio::task::spawn_blocking(move || {
+        let new_settings = settings.set(patch)?;
+        apply_runtime_settings(&new_settings, &downloader, &discord);
+        Ok(new_settings)
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Gagal menyimpan pengaturan: {e}")))?
 }
 
 fn apply_runtime_settings(

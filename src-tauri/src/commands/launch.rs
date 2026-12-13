@@ -89,37 +89,44 @@ pub async fn launch_start(
     let inst_id_clone = instance_id.clone();
 
     let launch_service = state.launch.clone();
+    let instances_store = state.instances.clone();
     let discord = state.discord.clone();
     let logs = state.logs.clone();
-    let instance_info = state.instances.get(&instance_id).ok().map(|inst| {
-        (
-            inst.name.clone(),
-            inst.minecraft_version.clone(),
-            format!("{:?}", inst.loader.loader_type),
-            inst.icon_url.clone(),
-        )
-    });
-
-    if let Some((ref name, ref mc_ver, ref loader, _)) = instance_info {
-        logs.record_entry(
-            "system",
-            format!(
-                "Memulai peluncuran instance '{}' (Minecraft {}, loader {})",
-                name, mc_ver, loader
-            ),
-        );
-    } else {
-        logs.record_entry(
-            "system",
-            format!(
-                "Memulai peluncuran instance '{}' (versi {})",
-                instance_id, version_id
-            ),
-        );
-    }
 
     tokio::spawn(async move {
         let _guard = task_guard;
+        let inst_id_lookup = inst_id_clone.clone();
+        let instance_info = tokio::task::spawn_blocking(move || {
+            instances_store.get(&inst_id_lookup).ok().map(|inst| {
+                (
+                    inst.name.clone(),
+                    inst.minecraft_version.clone(),
+                    format!("{:?}", inst.loader.loader_type),
+                    inst.icon_url.clone(),
+                )
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((ref name, ref mc_ver, ref loader, _)) = instance_info {
+            logs.record_entry(
+                "system",
+                format!(
+                    "Memulai peluncuran instance '{}' (Minecraft {}, loader {})",
+                    name, mc_ver, loader
+                ),
+            );
+        } else {
+            logs.record_entry(
+                "system",
+                format!(
+                    "Memulai peluncuran instance '{}' (versi {})",
+                    inst_id_clone, version_id
+                ),
+            );
+        }
         let app1 = app_clone.clone();
         let inst_id1 = inst_id_clone.clone();
         let on_log = move |lines: Vec<launcher_launch::LogLine>| {
@@ -139,11 +146,15 @@ pub async fn launch_start(
         let logs_exit = logs.clone();
         let process_exited = Arc::new(AtomicBool::new(false));
         let process_exited_cb = Arc::clone(&process_exited);
+        let discord_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let discord_lock_exit = Arc::clone(&discord_lock);
         let on_exit = move |code: Option<i32>| {
             process_exited_cb.store(true, Ordering::Release);
             let discord_idle = discord_exit.clone();
             let launch_check = launch_exit.clone();
+            let d_lock = Arc::clone(&discord_lock_exit);
             tokio::spawn(async move {
+                let _guard = d_lock.lock().await;
                 if !launch_check.has_running_instances().await {
                     discord_idle.set_idle();
                 }
@@ -210,11 +221,14 @@ pub async fn launch_start(
                     "stdout",
                     format!("Game berhasil diluncurkan (PID {}).", pid),
                 );
-                if !process_exited.load(Ordering::Acquire)
-                    && launch_service.is_running(&inst_id_clone).await
                 {
-                    if let Some((name, ver, loader, icon_url)) = instance_info {
-                        discord.set_playing(name, ver, loader, icon_url);
+                    let _guard = discord_lock.lock().await;
+                    if !process_exited.load(Ordering::Acquire)
+                        && launch_service.is_running(&inst_id_clone).await
+                    {
+                        if let Some((name, ver, loader, icon_url)) = instance_info {
+                            discord.set_playing(name, ver, loader, icon_url);
+                        }
                     }
                 }
                 let _ = app_clone.emit(

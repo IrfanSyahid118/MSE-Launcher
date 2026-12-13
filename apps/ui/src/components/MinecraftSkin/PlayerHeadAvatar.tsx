@@ -125,6 +125,10 @@ export function PlayerHeadAvatar({
     canvasFallbackUsed === canvasSkinUrl ? fallbackSkinUrl : canvasSkinUrl
 
   useEffect(() => {
+    setCanvasFallbackUsed(null)
+  }, [canvasSkinUrl])
+
+  useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
     const context = canvas.getContext('2d')
@@ -159,6 +163,9 @@ export function PlayerHeadAvatar({
 
     return () => {
       cancelled = true
+      image.onload = null
+      image.onerror = null
+      image.src = ''
     }
   }, [canvasSkinUrl, effectiveCanvasSrc, fallbackSkinUrl, size])
 

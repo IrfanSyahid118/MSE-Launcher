@@ -66,14 +66,16 @@ export function SkinThumbnail({
       context.clearRect(0, 0, canvas.width, canvas.height)
 
       const armWidth = isSlim ? 3 : 4
+      const rightArmX = 4 - armWidth
+      const leftArmX = 12
       const legY = 20
       const armY = 8
 
       const base: Region[] = [
         { sx: 4, sy: 20, sw: 4, sh: 12, dx: 4, dy: legY },
         { sx: 20, sy: 52, sw: 4, sh: 12, dx: 8, dy: legY },
-        { sx: 44, sy: 20, sw: armWidth, sh: 12, dx: 0, dy: armY },
-        { sx: 36, sy: 52, sw: armWidth, sh: 12, dx: 16 - armWidth, dy: armY },
+        { sx: 44, sy: 20, sw: armWidth, sh: 12, dx: rightArmX, dy: armY },
+        { sx: 36, sy: 52, sw: armWidth, sh: 12, dx: leftArmX, dy: armY },
         { sx: 20, sy: 20, sw: 8, sh: 12, dx: 4, dy: armY },
         { sx: 8, sy: 8, sw: 8, sh: 8, dx: 4, dy: 0 },
       ]
@@ -81,8 +83,8 @@ export function SkinThumbnail({
       const overlay: Region[] = [
         { sx: 4, sy: 36, sw: 4, sh: 12, dx: 4, dy: legY },
         { sx: 4, sy: 52, sw: 4, sh: 12, dx: 8, dy: legY },
-        { sx: 44, sy: 36, sw: armWidth, sh: 12, dx: 0, dy: armY },
-        { sx: 52, sy: 52, sw: armWidth, sh: 12, dx: 16 - armWidth, dy: armY },
+        { sx: 44, sy: 36, sw: armWidth, sh: 12, dx: rightArmX, dy: armY },
+        { sx: 52, sy: 52, sw: armWidth, sh: 12, dx: leftArmX, dy: armY },
         { sx: 20, sy: 36, sw: 8, sh: 12, dx: 4, dy: armY },
         { sx: 40, sy: 8, sw: 8, sh: 8, dx: 4, dy: 0 },
       ]
@@ -114,6 +116,9 @@ export function SkinThumbnail({
     image.src = skinUrl
     return () => {
       cancelled = true
+      image.onload = null
+      image.onerror = null
+      image.src = ''
     }
   }, [isSlim, pixel, skinUrl])
 
@@ -127,7 +132,7 @@ export function SkinThumbnail({
       <canvas
         ref={canvasRef}
         className={`${styles.canvas} ${className ?? ''}`}
-        hidden={broken}
+        style={broken ? { display: 'none' } : undefined}
         aria-hidden
         data-testid="skin-thumbnail"
       />

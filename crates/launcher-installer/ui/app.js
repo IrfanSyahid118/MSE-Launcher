@@ -119,6 +119,9 @@ const appState = {
   portableDir: '',
   uninstallDir: '',
   installedExePath: null,
+  progressKind: null, // 'install' | 'portable' | 'uninstall'
+  progressStage: '',
+  doneKind: null, // 'install' | 'portable' | 'uninstall'
 }
 
 const $ = (id) => document.getElementById(id)
@@ -171,13 +174,36 @@ function applyTranslations() {
   $('btn-error-back').textContent = s.back
   $('btn-error-close').textContent = s.close
 
+  if (appState.progressKind === 'portable') {
+    $('progress-title').textContent = s.progressPortableTitle
+  } else if (appState.progressKind === 'uninstall') {
+    $('progress-title').textContent = s.progressUninstallTitle
+  } else if (appState.progressKind === 'install') {
+    $('progress-title').textContent = s.progressInstallTitle
+  }
+  if (appState.progressStage) {
+    $('progress-stage').textContent = s.stages[appState.progressStage] || appState.progressStage
+  }
+
+  if (appState.doneKind === 'portable') {
+    $('done-title').textContent = s.donePortableTitle
+    $('done-subtitle').textContent = s.donePortableSub
+  } else if (appState.doneKind === 'uninstall') {
+    $('done-title').textContent = s.doneUninstallTitle
+    $('done-subtitle').textContent = s.doneUninstallSub
+  } else if (appState.doneKind === 'install') {
+    $('done-title').textContent = s.doneInstallTitle
+    $('done-subtitle').textContent = s.doneInstallSub
+  }
+
+  const hasTargetPath = Boolean($('path-input').value.trim())
   if (!appState.hasPayload && appState.mode === 'install') {
     $('payload-warning').textContent = s.noPayload
     $('payload-warning').classList.remove('hidden')
     $('btn-start-install').disabled = true
   } else {
     $('payload-warning').classList.add('hidden')
-    $('btn-start-install').disabled = false
+    $('btn-start-install').disabled = !hasTargetPath
   }
 }
 
@@ -214,11 +240,18 @@ async function init() {
 
   await listen('installer:progress', (event) => {
     const { percent, stage } = event.payload
+    appState.progressStage = stage
     $('progress-fill').style.width = `${percent}%`
     $('progress-pct').textContent = `${percent}%`
     $('progress-stage').textContent = t().stages[stage] || stage
   })
 }
+
+$('path-input').addEventListener('input', () => {
+  if (appState.mode === 'install') {
+    $('btn-start-install').disabled = !appState.hasPayload || !$('path-input').value.trim()
+  }
+})
 
 $('lang-id').addEventListener('click', () => {
   appState.lang = 'id'
@@ -267,7 +300,8 @@ $('btn-browse').addEventListener('click', async () => {
     showView('view-error')
   } finally {
     browseBtn.disabled = false
-    startBtn.disabled = false
+    startBtn.disabled =
+      (!appState.hasPayload && appState.mode === 'install') || !$('path-input').value.trim()
   }
 })
 
@@ -277,6 +311,9 @@ $('btn-start-install').addEventListener('click', async () => {
 
   const s = t()
   const isPortable = appState.installMode === 'portable'
+  appState.progressKind = isPortable ? 'portable' : 'install'
+  appState.progressStage = ''
+  appState.doneKind = null
   $('progress-title').textContent = isPortable ? s.progressPortableTitle : s.progressInstallTitle
   $('progress-fill').style.width = '0%'
   $('progress-pct').textContent = '0%'
@@ -293,6 +330,7 @@ $('btn-start-install').addEventListener('click', async () => {
       },
     })
     appState.installedExePath = done.installedExePath
+    appState.doneKind = isPortable ? 'portable' : 'install'
     $('done-title').textContent = isPortable ? s.donePortableTitle : s.doneInstallTitle
     $('done-subtitle').textContent = isPortable ? s.donePortableSub : s.doneInstallSub
     $('row-launch-after').classList.remove('hidden')
@@ -305,6 +343,9 @@ $('btn-start-install').addEventListener('click', async () => {
 
 $('btn-start-uninstall').addEventListener('click', async () => {
   const s = t()
+  appState.progressKind = 'uninstall'
+  appState.progressStage = ''
+  appState.doneKind = null
   $('progress-title').textContent = s.progressUninstallTitle
   $('progress-fill').style.width = '0%'
   $('progress-pct').textContent = '0%'
@@ -316,6 +357,7 @@ $('btn-start-uninstall').addEventListener('click', async () => {
       removeUserData: $('chk-remove-data').checked,
     })
     appState.installedExePath = null
+    appState.doneKind = 'uninstall'
     $('done-title').textContent = s.doneUninstallTitle
     $('done-subtitle').textContent = s.doneUninstallSub
     $('row-launch-after').classList.add('hidden')
@@ -335,7 +377,7 @@ $('btn-finish').addEventListener('click', async () => {
       $('chk-launch-after').checked &&
       Boolean(appState.installedExePath)
     await invoke('installer_launch_and_exit', {
-      exePath: shouldLaunch ? appState.installedExePath : null,
+      launchAfter: shouldLaunch,
     })
   } catch (err) {
     $('error-message').textContent = String(err)

@@ -25,41 +25,6 @@ pub fn offline_uuid(username: &str) -> String {
     Uuid::from_bytes(hash.into()).to_string()
 }
 
-/// Menghitung UUID offline Minecraft standar dengan penyesuaian model lengan (slim vs classic).
-/// Di Minecraft client, (uuid.hashCode() & 1) menentukan model: 1 = slim (Alex 3px), 0 = classic (Steve 4px).
-pub fn offline_uuid_with_variant(username: &str, is_slim: bool) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(b"OfflinePlayer:");
-    hasher.update(username.as_bytes());
-    let mut hash = hasher.finalize();
-
-    if let Some(b) = hash.get_mut(6) {
-        *b = (*b & 0x0f) | 0x30;
-    }
-    if let Some(b) = hash.get_mut(8) {
-        *b = (*b & 0x3f) | 0x80;
-    }
-
-    let mut bytes: [u8; 16] = hash.into();
-    let mut most_arr = [0u8; 8];
-    let mut least_arr = [0u8; 8];
-    most_arr.copy_from_slice(&bytes[..8]);
-    least_arr.copy_from_slice(&bytes[8..]);
-    let most = u64::from_be_bytes(most_arr);
-    let least = u64::from_be_bytes(least_arr);
-    let hilo = most ^ least;
-    let hi = (hilo >> 32) as u32;
-    let lo = hilo as u32;
-    let current_bit = (hi ^ lo) & 1;
-
-    let target_bit = if is_slim { 1 } else { 0 };
-    if current_bit != target_bit {
-        bytes[15] ^= 1;
-    }
-
-    Uuid::from_bytes(bytes).to_string()
-}
-
 #[derive(Clone)]
 pub struct AccountsStore {
     paths: DataPaths,
@@ -220,6 +185,28 @@ impl AccountsStore {
         self.persist_next(&mut cache_guard, next)
     }
 
+    pub fn update_account_with<F>(
+        &self,
+        account_id: &str,
+        f: F,
+    ) -> Result<Account, LauncherErrorPayload>
+    where
+        F: FnOnce(&mut Account) -> Result<(), LauncherErrorPayload>,
+    {
+        let mut cache_guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = cache_guard.clone();
+        let acc = next
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id || a.uuid == account_id)
+            .ok_or_else(|| LauncherErrorPayload::not_found("Akun tidak ditemukan."))?;
+        f(acc)?;
+        acc.tokens = None;
+        let updated = acc.clone();
+        self.persist_next(&mut cache_guard, next)?;
+        Ok(updated)
+    }
+
     pub fn update_skin(
         &self,
         account_id: &str,
@@ -240,10 +227,6 @@ impl AccountsStore {
         }
         if let Some(ref variant) = skin_variant {
             acc.skin_variant = Some(variant.clone());
-            if acc.account_type == AccountType::Offline {
-                let is_slim = variant.eq_ignore_ascii_case("slim");
-                acc.uuid = offline_uuid_with_variant(&acc.username, is_slim);
-            }
         }
         if cape_url.is_some() {
             acc.cape_url = cape_url;
@@ -308,76 +291,65 @@ mod tests {
     }
 
     #[test]
-    fn test_offline_uuid_with_variant() {
-        let slim_uuid = offline_uuid_with_variant("Player", true);
-        let u_slim = Uuid::parse_str(&slim_uuid).unwrap();
-        let bytes_slim = u_slim.as_bytes();
-        let most_slim = u64::from_be_bytes(bytes_slim[0..8].try_into().unwrap());
-        let least_slim = u64::from_be_bytes(bytes_slim[8..16].try_into().unwrap());
-        let hilo_slim = most_slim ^ least_slim;
-        let hash_slim = ((hilo_slim >> 32) as u32) ^ (hilo_slim as u32);
-        assert_eq!(hash_slim & 1, 1);
-
-        let classic_uuid = offline_uuid_with_variant("Player", false);
-        let u_classic = Uuid::parse_str(&classic_uuid).unwrap();
-        let bytes_classic = u_classic.as_bytes();
-        let most_classic = u64::from_be_bytes(bytes_classic[0..8].try_into().unwrap());
-        let least_classic = u64::from_be_bytes(bytes_classic[8..16].try_into().unwrap());
-        let hilo_classic = most_classic ^ least_classic;
-        let hash_classic = ((hilo_classic >> 32) as u32) ^ (hilo_classic as u32);
-        assert_eq!(hash_classic & 1, 0);
-    }
-
-    #[test]
-    fn test_n16_offline_skin_variant_change_keeps_id_in_sync() {
+    fn test_n16_offline_skin_variant_change_keeps_id_and_uuid_stable() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DataPaths::new(tmp.path());
         let store = AccountsStore::new(paths.clone());
 
         let created = store.create_offline("VariantSyncUser").unwrap();
         let old_id = created.id.clone();
+        let original_uuid = created.uuid.clone();
 
         let skins_dir = paths.root.join("skins");
         std::fs::create_dir_all(&skins_dir).unwrap();
         let old_skin_file = skins_dir.join(format!("{}.png", old_id));
         std::fs::write(&old_skin_file, b"PNG_DATA").unwrap();
 
-        let target_variant = if offline_uuid_with_variant("VariantSyncUser", true) != created.uuid {
-            "slim"
-        } else {
-            "classic"
-        };
+        for target_variant in ["slim", "classic"] {
+            let updated = store
+                .update_skin(
+                    &old_id,
+                    Some(old_skin_file.to_string_lossy().to_string()),
+                    Some(target_variant.to_string()),
+                    None,
+                )
+                .unwrap();
 
+            assert_eq!(
+                updated.id, old_id,
+                "Account ID must stay stable when offline variant changes"
+            );
+            assert_eq!(
+                updated.uuid, original_uuid,
+                "Offline Minecraft UUID must stay stable so world playerdata is not lost"
+            );
+            assert!(store.get(&old_id).is_some());
+            assert!(skins_dir.join(format!("{}.png", updated.id)).exists());
+        }
+    }
+
+    #[test]
+    fn test_update_account_with_clears_tokens_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(tmp.path());
+        let store = AccountsStore::new(paths);
+
+        let created = store.create_offline("MutateUser").unwrap();
         let updated = store
-            .update_skin(
-                &old_id,
-                Some(old_skin_file.to_string_lossy().to_string()),
-                Some(target_variant.to_string()),
-                None,
-            )
+            .update_account_with(&created.id, |acc| {
+                acc.skin_variant = Some("slim".to_string());
+                acc.tokens = Some(launcher_types::AccountTokens {
+                    access_token: "secret".to_string(),
+                    refresh_token: "refresh".to_string(),
+                });
+                Ok(())
+            })
             .unwrap();
 
-        let expected_uuid = offline_uuid_with_variant("VariantSyncUser", target_variant == "slim");
-        assert_eq!(
-            updated.id, old_id,
-            "Account ID must stay stable when offline variant changes"
-        );
-        assert_eq!(
-            updated.uuid, expected_uuid,
-            "Game launch UUID must reflect chosen skin variant"
-        );
-        assert!(
-            store.get(&old_id).is_some(),
-            "Account lookup by previous active_account_id ({}) failed after skin_variant={} changed id to {}",
-            old_id,
-            target_variant,
-            updated.id
-        );
-        assert!(
-            skins_dir.join(format!("{}.png", updated.id)).exists(),
-            "Expected skin file for account.id ({}.png) to exist, only {}.png exists",
-            updated.id,
-            old_id
-        );
+        assert_eq!(updated.skin_variant.as_deref(), Some("slim"));
+        assert!(updated.tokens.is_none());
+        let reloaded = store.get(&created.id).unwrap();
+        assert_eq!(reloaded.skin_variant.as_deref(), Some("slim"));
+        assert!(reloaded.tokens.is_none());
     }
 }

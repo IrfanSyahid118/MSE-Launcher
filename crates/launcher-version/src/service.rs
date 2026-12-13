@@ -193,8 +193,7 @@ impl VersionService {
 
     async fn fetch_manifest_cached(&self) -> Result<MojangVersionList, LauncherErrorPayload> {
         let cache_file = self.paths.cache_dir.join("version_manifest_v2.json");
-        let _ =
-            launcher_security::ensure_descendants_no_symlink(&self.paths.cache_dir, &cache_file);
+        launcher_security::ensure_descendants_no_symlink(&self.paths.cache_dir, &cache_file)?;
 
         if cache_file.exists() {
             if let Ok(metadata) = fs::metadata(&cache_file) {
@@ -306,11 +305,7 @@ impl VersionService {
             let base_clean = base_url.trim_end_matches('/');
             format!("{}/{}", base_clean, rel_path.trim_start_matches('/'))
         };
-        let url = if let Some(rest) = raw_url.strip_prefix("http://") {
-            format!("https://{}", rest)
-        } else {
-            raw_url
-        };
+        let url = Self::upgrade_http_url(&raw_url);
 
         tasks.push(DownloadTask {
             url,
@@ -362,22 +357,36 @@ impl VersionService {
                     &format!("{}.jar", client_version_id),
                 )?;
 
-                let upgraded_client_url = Self::upgrade_http_url(&client.url);
-                tasks.push(DownloadTask {
-                    url: upgraded_client_url,
-                    destination: dest,
-                    expected_sha1: if client.sha1.is_empty() {
-                        None
-                    } else {
-                        Some(client.sha1.clone())
-                    },
-                    expected_sha256: None,
-                    expected_size: if client.size == 0 {
-                        None
-                    } else {
-                        Some(client.size)
-                    },
-                });
+                let explicit_client_url = client.url.trim();
+                let missing_checksum = client.sha1.trim().is_empty();
+                let size_matches = client.size == 0
+                    || dest
+                        .metadata()
+                        .map(|m| m.len() == client.size)
+                        .unwrap_or(false);
+                let dest_is_regular_file = fs::symlink_metadata(&dest)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false);
+                if !explicit_client_url.is_empty()
+                    && !(missing_checksum && dest_is_regular_file && size_matches)
+                {
+                    let upgraded_client_url = Self::upgrade_http_url(explicit_client_url);
+                    tasks.push(DownloadTask {
+                        url: upgraded_client_url,
+                        destination: dest,
+                        expected_sha1: if client.sha1.trim().is_empty() {
+                            None
+                        } else {
+                            Some(client.sha1.clone())
+                        },
+                        expected_sha256: None,
+                        expected_size: if client.size == 0 {
+                            None
+                        } else {
+                            Some(client.size)
+                        },
+                    });
+                }
             }
         }
 
@@ -388,14 +397,17 @@ impl VersionService {
 
             if let Some(ref downloads) = lib.downloads {
                 if let Some(ref artifact) = downloads.artifact {
+                    let fallback_rel = Self::maven_to_path(&lib.name);
+                    let rel_path = artifact
+                        .path
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or(&fallback_rel);
                     self.push_artifact_download_task(
                         &mut tasks,
                         artifact,
                         lib.url.as_deref(),
-                        artifact
-                            .path
-                            .as_deref()
-                            .unwrap_or(&Self::maven_to_path(&lib.name)),
+                        rel_path,
                     )?;
                 }
 
@@ -410,11 +422,16 @@ impl VersionService {
                         if let Some(artifact) = classifiers.get(&native_key) {
                             let fallback_rel =
                                 Self::maven_to_path(&format!("{}:{}", lib.name, native_key));
+                            let rel_path = artifact
+                                .path
+                                .as_deref()
+                                .filter(|p| !p.trim().is_empty())
+                                .unwrap_or(&fallback_rel);
                             self.push_artifact_download_task(
                                 &mut tasks,
                                 artifact,
                                 lib.url.as_deref(),
-                                artifact.path.as_deref().unwrap_or(&fallback_rel),
+                                rel_path,
                             )?;
                         }
                     }
@@ -445,11 +462,7 @@ impl VersionService {
                     .unwrap_or("https://libraries.minecraft.net/");
                 let base_clean = base_url.trim_end_matches('/');
                 let raw_url = format!("{}/{}", base_clean, rel_path.trim_start_matches('/'));
-                let url = if let Some(rest) = raw_url.strip_prefix("http://") {
-                    format!("https://{}", rest)
-                } else {
-                    raw_url
-                };
+                let url = Self::upgrade_http_url(&raw_url);
 
                 tasks.push(DownloadTask {
                     url,
@@ -488,28 +501,47 @@ impl VersionService {
                 .await;
 
         let index = if cache_valid {
-            match read_json_file::<MojangAssetIndex>(&index_file)? {
-                Some(idx) => idx,
-                None => {
-                    self.fetch_verified_json_bytes::<MojangAssetIndex>(
-                        &index_info.url,
-                        expected_sha1,
-                        expected_size,
-                        &self.paths.assets_dir,
-                        &index_file,
-                    )
-                    .await?
-                }
+            if let Ok(Some(idx)) = read_json_file::<MojangAssetIndex>(&index_file) {
+                idx
+            } else {
+                self.fetch_verified_json_bytes::<MojangAssetIndex>(
+                    &index_info.url,
+                    expected_sha1,
+                    expected_size,
+                    &self.paths.assets_dir,
+                    &index_file,
+                )
+                .await?
             }
         } else {
-            self.fetch_verified_json_bytes::<MojangAssetIndex>(
-                &index_info.url,
-                expected_sha1,
-                expected_size,
-                &self.paths.assets_dir,
-                &index_file,
-            )
-            .await?
+            match self
+                .fetch_verified_json_bytes::<MojangAssetIndex>(
+                    &index_info.url,
+                    expected_sha1,
+                    expected_size,
+                    &self.paths.assets_dir,
+                    &index_file,
+                )
+                .await
+            {
+                Ok(fresh) => fresh,
+                Err(net_err) if net_err.code == launcher_types::ErrorCode::Network => {
+                    if index_file.exists() {
+                        if let Ok(Some(cached)) = read_json_file::<MojangAssetIndex>(&index_file) {
+                            tracing::warn!(
+                                "Gagal mengambil indeks aset saat offline ({}); memakai cache lokal.",
+                                net_err.message
+                            );
+                            cached
+                        } else {
+                            return Err(net_err);
+                        }
+                    } else {
+                        return Err(net_err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         };
 
         Ok(Some((index_info.id.clone(), index)))
@@ -552,7 +584,12 @@ impl VersionService {
         let group = parts.first().copied().unwrap_or("").replace('.', "/");
         let artifact = parts.get(1).copied().unwrap_or("");
         let version = parts.get(2).copied().unwrap_or("");
-        let classifier = parts.get(3).map(|c| format!("-{}", c)).unwrap_or_default();
+        let classifier = parts
+            .get(3)
+            .copied()
+            .filter(|c| !c.is_empty())
+            .map(|c| format!("-{}", c))
+            .unwrap_or_default();
 
         format!(
             "{}/{}/{}/{}-{}{}.{}",
@@ -775,5 +812,54 @@ mod tests {
         server.abort();
         assert_eq!(err.code, launcher_types::ErrorCode::HashMismatch);
         assert!(!dest_file.exists());
+    }
+
+    #[test]
+    fn test_empty_artifact_path_and_empty_client_url_handled_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(temp.path());
+        let service = VersionService::new(paths.clone());
+
+        let ver_dir = paths.versions_dir.join("1.20.4");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        std::fs::write(ver_dir.join("1.20.4.jar"), b"cached-client").unwrap();
+
+        let detail = MojangVersionDetail {
+            id: "1.20.4".to_string(),
+            downloads: Some(MojangDownloads {
+                client: Some(MojangDownloadArtifact {
+                    path: None,
+                    sha1: String::new(),
+                    size: 0,
+                    url: String::new(),
+                }),
+                server: None,
+                client_mappings: None,
+            }),
+            libraries: vec![MojangLibrary {
+                name: "org.ow2.asm:asm:9.6".to_string(),
+                downloads: Some(MojangLibraryDownloads {
+                    artifact: Some(MojangDownloadArtifact {
+                        path: Some(String::new()),
+                        sha1: "0000".to_string(),
+                        size: 10,
+                        url: "https://example.com/asm-9.6.jar".to_string(),
+                    }),
+                    classifiers: None,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let tasks = service.build_version_download_tasks(&detail).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0]
+            .destination
+            .ends_with(std::path::Path::new("org/ow2/asm/asm/9.6/asm-9.6.jar")));
+        assert_eq!(
+            VersionService::maven_to_path("org.example:demo:1.0:"),
+            "org/example/demo/1.0/demo-1.0.jar"
+        );
     }
 }

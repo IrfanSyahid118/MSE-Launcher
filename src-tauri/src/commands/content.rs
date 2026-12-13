@@ -83,6 +83,14 @@ pub async fn content_project(
 }
 
 #[tauri::command]
+pub async fn content_resolve_icons(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<std::collections::HashMap<String, String>, LauncherErrorPayload> {
+    state.content.resolve_instance_icons(&instance_id).await
+}
+
+#[tauri::command]
 pub async fn content_versions(
     state: State<'_, AppState>,
     req: ContentVersionsRequest,
@@ -152,34 +160,45 @@ pub async fn content_install(
 }
 
 #[tauri::command]
-pub fn content_remove(
+pub async fn content_remove(
     state: State<'_, AppState>,
     req: ContentRemoveRequest,
 ) -> Result<Instance, LauncherErrorPayload> {
-    state.content.remove_with_world(
-        &req.instance_id,
-        req.provider,
-        &req.project_id,
-        req.world_id.as_deref(),
-    )
+    let content = state.content.clone();
+    tokio::task::spawn_blocking(move || {
+        content.remove_with_world(
+            &req.instance_id,
+            req.provider,
+            &req.project_id,
+            req.world_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Task hapus konten gagal: {e}")))?
 }
 
 #[tauri::command]
-pub fn content_toggle(
+pub async fn content_toggle(
     state: State<'_, AppState>,
     req: ContentToggleRequest,
 ) -> Result<Instance, LauncherErrorPayload> {
-    state
-        .content
-        .toggle(&req.instance_id, req.provider, &req.project_id, req.enabled)
+    let content = state.content.clone();
+    tokio::task::spawn_blocking(move || {
+        content.toggle(&req.instance_id, req.provider, &req.project_id, req.enabled)
+    })
+    .await
+    .map_err(|e| LauncherErrorPayload::internal(format!("Task ubah status konten gagal: {e}")))?
 }
 
 #[tauri::command]
-pub fn content_worlds(
+pub async fn content_worlds(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<Vec<SavedWorld>, LauncherErrorPayload> {
-    state.content.worlds(&instance_id)
+    let content = state.content.clone();
+    tokio::task::spawn_blocking(move || content.worlds(&instance_id))
+        .await
+        .map_err(|e| LauncherErrorPayload::internal(format!("Task daftar world gagal: {e}")))?
 }
 
 #[tauri::command]

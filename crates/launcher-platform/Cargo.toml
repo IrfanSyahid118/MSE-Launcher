@@ -8,12 +8,10 @@ repository.workspace = true
 [dependencies]
 launcher-types = { path = "../launcher-types" }
 launcher-security = { path = "../launcher-security" }
-tokio = { workspace = true, features = ["sync", "fs"] }
+tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 fastrand = { workspace = true }
-thiserror = { workspace = true }
-dunce = { workspace = true }
 zeroize = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }

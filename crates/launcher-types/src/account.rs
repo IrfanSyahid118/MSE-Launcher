@@ -99,20 +99,6 @@ pub struct SetActiveCapeRequest {
     pub custom_cape_data: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallSkinResourcePackRequest {
-    pub account_id: String,
-    pub instance_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallSkinResourcePackResult {
-    pub updated_instances: u32,
-    pub pack_file_name: String,
-}
-
 fn default_schema_version() -> u32 {
     1
 }

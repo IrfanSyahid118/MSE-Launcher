@@ -7,18 +7,14 @@ repository.workspace = true
 
 [dependencies]
 launcher-types = { path = "../launcher-types" }
-launcher-security = { path = "../launcher-security" }
 launcher-net = { path = "../launcher-net" }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 launcher-net = { path = "../launcher-net", features = ["test-http"] }

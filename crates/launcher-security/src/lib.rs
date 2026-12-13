@@ -217,8 +217,14 @@ fn check_not_symlink_if_exists(path: &Path) -> Result<bool, LauncherErrorPayload
 }
 
 fn relative_components_within<'a>(root: &Path, target: &'a Path) -> Option<Vec<Component<'a>>> {
-    let root_comps: Vec<Component<'_>> = root.components().collect();
-    let target_comps: Vec<Component<'a>> = target.components().collect();
+    let root_comps: Vec<Component<'_>> = root
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let target_comps: Vec<Component<'a>> = target
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
     if target_comps.len() < root_comps.len() {
         return None;
     }
@@ -348,9 +354,25 @@ pub fn safe_create_new_file(path: &Path, private_unix: bool) -> Result<File, Lau
     })
 }
 
+fn is_same_root_path(root: &Path, target: &Path) -> bool {
+    if target == root {
+        return true;
+    }
+    if relative_components_within(root, target).is_some_and(|rel| rel.is_empty()) {
+        return true;
+    }
+    if root.exists() && target.exists() {
+        if let (Ok(c_root), Ok(c_target)) = (dunce::canonicalize(root), dunce::canonicalize(target))
+        {
+            return c_root == c_target;
+        }
+    }
+    false
+}
+
 /// Menghapus direktori target secara rekursif hanya bila ia turunan ketat `root` dan bebas symlink/junction.
 pub fn safe_remove_dir_all_within(root: &Path, target: &Path) -> Result<(), LauncherErrorPayload> {
-    if target == root {
+    if is_same_root_path(root, target) {
         return Err(LauncherErrorPayload::invalid_input(
             "Operasi penghapusan direktori root ditolak.",
         ));
@@ -387,7 +409,7 @@ pub fn safe_remove_dir_all_within(root: &Path, target: &Path) -> Result<(), Laun
 
 /// Menghapus satu berkas (bukan direktori) di dalam `root` setelah memeriksa batas & bebas symlink pada induk maupun target.
 pub fn safe_remove_file_within(root: &Path, target: &Path) -> Result<(), LauncherErrorPayload> {
-    if target == root {
+    if is_same_root_path(root, target) {
         return Err(LauncherErrorPayload::invalid_input(
             "Target penghapusan berkas tidak valid.",
         ));
@@ -432,6 +454,11 @@ pub fn validate_relative_symlink_target_within(
     let rel_link = link_path.strip_prefix(root).map_err(|_| {
         LauncherErrorPayload::invalid_input("Lokasi symlink berada di luar direktori target.")
     })?;
+    if rel_link.as_os_str().is_empty() {
+        return Err(LauncherErrorPayload::invalid_input(
+            "Lokasi symlink tidak boleh menunjuk ke root direktori.",
+        ));
+    }
 
     let mut stack: Vec<String> = Vec::new();
     if let Some(parent) = rel_link.parent() {
@@ -519,6 +546,7 @@ pub fn canonicalize_with_tail(path: &Path) -> PathBuf {
 fn ensure_disk_or_unix_path(
     path: &Path,
     reject_parent_dir: bool,
+    allow_verbatim_disk: bool,
 ) -> Result<(), LauncherErrorPayload> {
     for comp in path.components() {
         match comp {
@@ -527,10 +555,17 @@ fn ensure_disk_or_unix_path(
                     "Path tidak boleh mengandung komponen '..'.",
                 ));
             }
-            Component::Prefix(prefix) if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {
-                return Err(LauncherErrorPayload::invalid_input(
-                    "Path UNC, Verbatim, atau device Windows tidak diizinkan.",
-                ));
+            Component::Prefix(prefix) => {
+                let allowed = match prefix.kind() {
+                    std::path::Prefix::Disk(_) => true,
+                    std::path::Prefix::VerbatimDisk(_) => allow_verbatim_disk,
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(LauncherErrorPayload::invalid_input(
+                        "Path UNC, Verbatim, atau device Windows tidak diizinkan.",
+                    ));
+                }
             }
             _ => {}
         }
@@ -552,7 +587,7 @@ pub fn validate_data_root_candidate(path: &Path) -> Result<(), LauncherErrorPayl
         ));
     }
 
-    ensure_disk_or_unix_path(path, true)?;
+    ensure_disk_or_unix_path(path, true, false)?;
 
     if path.parent().is_none() {
         return Err(LauncherErrorPayload::invalid_input(
@@ -563,14 +598,17 @@ pub fn validate_data_root_candidate(path: &Path) -> Result<(), LauncherErrorPayl
     #[cfg(windows)]
     {
         let resolved = canonicalize_with_tail(path);
-        ensure_disk_or_unix_path(&resolved, true)?;
+        ensure_disk_or_unix_path(&resolved, true, true)?;
         if resolved.parent().is_none() {
             return Err(LauncherErrorPayload::invalid_input(
                 "Root data launcher tidak boleh menunjuk ke root drive atau root filesystem.",
             ));
         }
-        let normalized = resolved
-            .to_string_lossy()
+        let resolved_lossy = resolved.to_string_lossy();
+        let stripped_verbatim = resolved_lossy
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&resolved_lossy);
+        let normalized = stripped_verbatim
             .replace('/', "\\")
             .trim_end_matches('\\')
             .to_ascii_lowercase();
@@ -589,9 +627,10 @@ pub fn validate_data_root_candidate(path: &Path) -> Result<(), LauncherErrorPayl
             "ProgramData",
         ] {
             if let Ok(val) = std::env::var(var) {
-                let norm = dunce::canonicalize(&val)
-                    .unwrap_or_else(|_| PathBuf::from(val))
-                    .to_string_lossy()
+                let canon = dunce::canonicalize(&val).unwrap_or_else(|_| PathBuf::from(val));
+                let canon_lossy = canon.to_string_lossy();
+                let stripped = canon_lossy.strip_prefix("\\\\?\\").unwrap_or(&canon_lossy);
+                let norm = stripped
                     .replace('/', "\\")
                     .trim_end_matches('\\')
                     .to_ascii_lowercase();
@@ -646,7 +685,7 @@ pub fn validate_java_executable_path(path: &Path) -> Result<PathBuf, LauncherErr
         ));
     }
     // Reject UNC/device/verbatim prefixes and traversal before canonicalize triggers SMB probes.
-    ensure_disk_or_unix_path(path, true)?;
+    ensure_disk_or_unix_path(path, true, false)?;
 
     let check_java_name = |p: &Path| -> bool {
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
@@ -672,7 +711,7 @@ pub fn validate_java_executable_path(path: &Path) -> Result<PathBuf, LauncherErr
             e
         ))
     })?;
-    ensure_disk_or_unix_path(&canonical, true)?;
+    ensure_disk_or_unix_path(&canonical, true, true)?;
 
     if !check_java_name(&canonical) {
         return Err(LauncherErrorPayload::invalid_input(
@@ -784,6 +823,61 @@ pub fn slugify_instance_name(name: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let clean = match filtered.iter().rposition(|&b| b != b'=') {
+        Some(idx) => &filtered[..=idx],
+        None => return Some(Vec::new()),
+    };
+    if clean.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in clean {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn encode_base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) & 0x3F] as char);
+        out.push(TABLE[(triple >> 12) & 0x3F] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(triple >> 6) & 0x3F] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[triple & 0x3F] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -957,5 +1051,47 @@ mod tests {
         assert!(
             validate_relative_symlink_target_within(root, &unnormalized, "../../escape").is_err()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_case_insensitive_root_removal_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("MyRoot");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep.txt"), b"ok").unwrap();
+
+        let alt_case_target = PathBuf::from(root.to_string_lossy().to_ascii_lowercase());
+        assert!(safe_remove_dir_all_within(&root, &alt_case_target).is_err());
+        assert!(safe_remove_file_within(&root, &alt_case_target).is_err());
+        assert!(root.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn test_curdir_root_allows_direct_child_and_rejects_escape() {
+        assert!(ensure_descendants_no_symlink(Path::new("."), Path::new("options.txt")).is_ok());
+        assert!(
+            ensure_descendants_no_symlink(Path::new("."), Path::new("../outside.txt")).is_err()
+        );
+        assert!(
+            ensure_descendants_no_symlink(Path::new("."), Path::new("/abs/outside.txt")).is_err()
+        );
+        assert!(validate_relative_symlink_target_within(
+            Path::new("root"),
+            Path::new("root"),
+            "target"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_base64_roundtrip_and_invalid() {
+        for raw in [b"".as_slice(), b"a", b"ab", b"abc", b"MSE-Launcher!"] {
+            let encoded = encode_base64(raw);
+            assert_eq!(decode_base64(&encoded).as_deref(), Some(raw));
+        }
+        assert_eq!(decode_base64("YQ ==\n").as_deref(), Some(b"a".as_slice()));
+        assert!(decode_base64("a").is_none());
+        assert!(decode_base64("ab?d").is_none());
     }
 }

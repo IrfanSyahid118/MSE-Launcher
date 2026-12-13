@@ -18,7 +18,10 @@ interface I18nValue {
 
 const I18nContext = createContext<I18nValue | null>(null)
 
-function interpolate(template: string, variables?: Record<string, string | number>): string {
+function interpolate(template: string | undefined, variables?: Record<string, string | number>): string {
+  if (typeof template !== 'string') {
+    return ''
+  }
   if (!variables) {
     return template
   }
@@ -36,10 +39,12 @@ export function I18nProvider({
   children: ReactNode
 }): ReactNode {
   const value = useMemo<I18nValue>(() => {
-    const dictionary = dictionaries[language]
+    const dictionary = dictionaries[language] ?? dictionaries.id
     return {
       language,
-      t: (key, variables) => interpolate(dictionary[key], variables),
+      // Fallback ke key: kunci yang belum termuat (mis. HMR) tidak boleh
+      // membuat seluruh layar crash saat interpolasi.
+      t: (key, variables) => interpolate(dictionary[key] ?? key, variables),
     }
   }, [language])
 
