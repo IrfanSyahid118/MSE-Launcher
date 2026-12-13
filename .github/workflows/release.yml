@@ -451,10 +451,7 @@ jobs:
             & gh release upload $tag @files --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            $releaseNotes = @"
-> **Windows SmartScreen note:** Release installers and portable binaries are currently unsigned. If Windows SmartScreen appears, click **More info -> Run anyway** and verify the file hash against \`SHA256SUMS.txt\`.
-
-"@
+            $releaseNotes = "> **Windows SmartScreen note:** Release installers and portable binaries are currently unsigned. If Windows SmartScreen appears, click **More info -> Run anyway** and verify the file hash against ``SHA256SUMS.txt``.`n`n"
             $argsList = @('release', 'create', $tag) + $files + @(
               '--title', "$tag - MSE Launcher $releaseVersion",
               '--notes', $releaseNotes,
